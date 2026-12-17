@@ -2,6 +2,8 @@ import AppError from "../../../utils/AppError.js";
 import { getAccountModel } from "../models/Account.js";
 import { getJournalLineModel } from "../models/JournalLine.js";
 import { getBankLedgerTransactionModel } from "../models/BankLedgerTransaction.js";
+import { getHrmsIntegrationConfigModel } from "../models/HrmsIntegrationConfig.js";
+import { isBankAccountObject } from "./bankReconciliationService.js";
 import {
   sumJournalLineAmounts,
 } from "../utils/balanceComputation.util.js";
@@ -55,7 +57,12 @@ export const getLedgerReport = async (accountId, companyId, startDate, endDate, 
     })
     .lean();
 
-  const bankLedgerTransactions = (account.groupName || "").toUpperCase().includes("BANK")
+  const HrmsIntegrationConfig = await getHrmsIntegrationConfigModel();
+  const hrmsConfig = await HrmsIntegrationConfig.findOne({ companyId, isActive: true })
+    .select("bankAccountIds")
+    .lean();
+
+  const bankLedgerTransactions = isBankAccountObject(account, hrmsConfig?.bankAccountIds || [])
     ? await BankLedgerTransaction.find({
         companyId,
         bankLedgerId: accountId,

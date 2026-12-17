@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import crypto from "crypto";
 import ApiResponse from "../../../utils/ApiResponse.js";
 import AppError from "../../../utils/AppError.js";
 import { createAuditLog } from "../../../utils/createAuditLog.js";
@@ -22,15 +23,14 @@ const handleControllerError = (error, res) => {
   });
 };
 
-const parseImportDate = (value) => {
-  if (value == null || value === "") return null;
+const parseImportDate = (value) => BankReconciliationService.parseBankDate(value);
 
-  const parsed = new Date(value);
-  if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() > 1970) {
-    return parsed;
-  }
+const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
 
-  return null;
+const PLACEHOLDER_REFS = new Set(["", "-", "--", "NA", "N/A", "NIL", "NONE", "NULL"]);
+const sanitizeReference = (value) => {
+  const text = String(value || "").trim();
+  return PLACEHOLDER_REFS.has(text.toUpperCase()) ? "" : text;
 };
 
 const getAbsoluteAmount = (value) => Math.abs(Number(value || 0));
@@ -82,18 +82,41 @@ const createMonthlySummaryBucket = (month) => ({
 /**
  * Normalizes output for frontend compatibility
  */
-const enrichBankTransaction = (tx, allocationsByBank) => ({
-  ...tx,
-  transactionDate: tx.date || tx.transactionDate, // Ensure compatibility
-  reference: tx.referenceNo || tx.reference,
-  availableAmount: Math.max(0, Math.abs(Number(tx.amount || 0)) - Math.abs(Number(tx.allocatedAmount || 0))),
-  reconciliationAllocations: (allocationsByBank.get(String(tx._id)) || []).map(a => ({
-    ...a,
-    bankTransactionId: String(a.bankTransactionId),
-    paymentId: a.paymentId ? String(a.paymentId) : null,
-    bankLedgerTransactionId: a.bankLedgerTransactionId ? String(a.bankLedgerTransactionId) : null,
-  })),
-});
+const enrichBankTransaction = (tx, allocationsByBank, ledgerTxMap = new Map()) => {
+  const rawAllocations = allocationsByBank.get(String(tx._id)) || [];
+  const totalAmount = Math.abs(Number(tx.amount || 0));
+  const sumFromAllocs = rawAllocations.reduce((sum, item) => sum + Math.abs(Number(item?.allocatedAmount || 0)), 0);
+  const allocatedAmount = Math.min(totalAmount, Math.max(Math.abs(Number(tx.allocatedAmount || 0)), round2(sumFromAllocs)));
+
+  return {
+    ...tx,
+    transactionDate: tx.date || tx.transactionDate,
+    reference: sanitizeReference(tx.referenceNo || tx.reference),
+    allocatedAmount,
+    availableAmount: Math.max(0, round2(totalAmount - allocatedAmount)),
+    reconciliationAllocations: rawAllocations.map((a) => {
+      const ledgerTx = a.bankLedgerTransactionId ? ledgerTxMap.get(String(a.bankLedgerTransactionId)) : null;
+      return {
+        ...a,
+        _id: String(a._id),
+        bankTransactionId: String(a.bankTransactionId),
+        paymentId: a.paymentId ? String(a.paymentId) : null,
+        bankLedgerTransactionId: a.bankLedgerTransactionId ? String(a.bankLedgerTransactionId) : null,
+        bookEntry: ledgerTx
+          ? {
+              _id: String(ledgerTx._id),
+              journalNumber: ledgerTx.journalId?.number || "",
+              date: ledgerTx.date,
+              reference: ledgerTx.referenceNo || ledgerTx.journalId?.referenceNumber || "",
+              narration: ledgerTx.narration || ledgerTx.journalId?.narration || "",
+              transactionType: ledgerTx.transactionType,
+              amount: ledgerTx.amount,
+            }
+          : null,
+      };
+    }),
+  };
+};
 
 const enrichBookEntry = (ledgerTx, paymentMap, allocationsByLedger, invoiceMap, journalLinesByJournalId) => {
   const journal = ledgerTx.journalId;
@@ -105,8 +128,9 @@ const enrichBookEntry = (ledgerTx, paymentMap, allocationsByLedger, invoiceMap, 
     bankLedgerTransactionId: a.bankLedgerTransactionId ? String(a.bankLedgerTransactionId) : null,
   }));
   const totalAmount = Math.abs(Number(ledgerTx.amount || 0));
-  const allocatedAmount = Math.abs(Number(ledgerTx.allocatedAmount || 0));
-  const unreconciledAmount = Math.max(0, totalAmount - allocatedAmount);
+  const sumFromAllocs = allocations.reduce((sum, item) => sum + Math.abs(Number(item?.allocatedAmount || 0)), 0);
+  const allocatedAmount = Math.min(totalAmount, Math.max(Math.abs(Number(ledgerTx.allocatedAmount || 0)), round2(sumFromAllocs)));
+  const unreconciledAmount = Math.max(0, round2(totalAmount - allocatedAmount));
   const journalLines = (journalLinesByJournalId.get(String(journal?._id)) || []).map((line) => ({
     ...line,
     isBankLedgerLine: String(line._id) === String(ledgerTx.journalLineId),
@@ -142,18 +166,16 @@ const enrichBookEntry = (ledgerTx, paymentMap, allocationsByLedger, invoiceMap, 
 export const getReconciliationOverview = async (req, res, next) => {
   try {
     const { companyId } = req.params;
-    const { status = "ALL", search = "", bankLedgerId } = req.query;
+    const { status = "ALL", search = "", bankLedgerId, startDate, endDate, asOnDate } = req.query;
 
     if (!bankLedgerId) {
-      // If no bankLedgerId is provided, we return empty data but with success
-      // to avoid breaking the frontend during initial load.
       return new ApiResponse({
         statusCode: 200,
         data: {
           bankTransactions: [],
           payments: [],
           openInvoices: [],
-          brs: { bookBalance: 0, bankBalance: 0, difference: 0 },
+          brs: await BankReconciliationService.getBRSReport(companyId, null),
           bankSummary: { total: 0, matched: 0, unmatched: 0 },
           paymentSummary: { total: 0, matched: 0, unmatched: 0 }
         },
@@ -171,7 +193,20 @@ export const getReconciliationOverview = async (req, res, next) => {
     await getAccountModel();
     await BankReconciliationService.ensureBankLedgerTransactionsForAccount(companyId, bankLedgerId);
 
-    const bankFilter = { companyId, bankLedgerId };
+    const parsedStart = startDate ? parseImportDate(startDate) : null;
+    const parsedEnd = endDate ? parseImportDate(endDate) : null;
+    if (parsedStart) parsedStart.setUTCHours(0, 0, 0, 0);
+    if (parsedEnd) parsedEnd.setUTCHours(23, 59, 59, 999);
+    const dateRange = {};
+    if (parsedStart) dateRange.$gte = parsedStart;
+    if (parsedEnd) dateRange.$lte = parsedEnd;
+    const hasDateFilter = Object.keys(dateRange).length > 0;
+
+    const bankFilter = {
+      companyId,
+      bankLedgerId,
+      ...(hasDateFilter ? { date: dateRange } : {}),
+    };
     if (status !== "ALL") bankFilter.reconciliationStatus = status;
     if (search) {
       bankFilter.$or = [
@@ -181,16 +216,29 @@ export const getReconciliationOverview = async (req, res, next) => {
       ];
     }
 
-    const [bankTransactions, bankLedgerTransactions, payments, allocations, openInvoices] = await Promise.all([
-      BankTransaction.find(bankFilter).sort({ date: -1 }).lean(),
-      BankLedgerTransaction.find({
-        companyId,
-        bankLedgerId,
-        ...(status !== "ALL" ? { reconciliationStatus: status } : {}),
-      })
+    const ledgerFilter = {
+      companyId,
+      bankLedgerId,
+      ...(hasDateFilter ? { date: dateRange } : {}),
+      ...(status !== "ALL" ? { reconciliationStatus: status } : {}),
+    };
+
+    const [bankTransactions, bankLedgerTransactions, allBankForStats, allLedgerForStats, payments, allocations, openInvoices] = await Promise.all([
+      BankTransaction.find(bankFilter).sort({ date: -1, postedAt: -1, statementOrder: -1 }).lean(),
+      BankLedgerTransaction.find(ledgerFilter)
         .populate("journalId")
         .sort({ date: -1, createdAt: -1 })
         .lean(),
+      BankTransaction.find({
+        companyId,
+        bankLedgerId,
+        ...(hasDateFilter ? { date: dateRange } : {}),
+      }).lean(),
+      BankLedgerTransaction.find({
+        companyId,
+        bankLedgerId,
+        ...(hasDateFilter ? { date: dateRange } : {}),
+      }).lean(),
       Payment.find({ companyId }).populate("journalId").lean(),
       Allocation.find({ companyId }).lean(),
       Invoice.find({ companyId, remainingAmount: { $gt: 0 } })
@@ -211,6 +259,21 @@ export const getReconciliationOverview = async (req, res, next) => {
         allocationsByLedger.get(String(a.bankLedgerTransactionId)).push(a);
       }
     });
+
+    const ledgerTxMap = new Map(bankLedgerTransactions.map((entry) => [String(entry._id), entry]));
+    const missingLinkedLedgerIds = [
+      ...new Set(
+        allocations
+          .map((a) => String(a.bankLedgerTransactionId || ""))
+          .filter((id) => id && !ledgerTxMap.has(id))
+      ),
+    ];
+    if (missingLinkedLedgerIds.length) {
+      const extraLedgers = await BankLedgerTransaction.find({ _id: { $in: missingLinkedLedgerIds } })
+        .populate("journalId")
+        .lean();
+      extraLedgers.forEach((entry) => ledgerTxMap.set(String(entry._id), entry));
+    }
 
     const paymentMap = new Map();
     payments.forEach(p => {
@@ -253,15 +316,16 @@ export const getReconciliationOverview = async (req, res, next) => {
     const invoices = await Invoice.find({ _id: { $in: invoiceIds } }).lean();
     const invoiceMap = new Map(invoices.map(i => [String(i._id), i]));
 
-    const brs = await BankReconciliationService.getBRSReport(companyId, bankLedgerId);
+    const brs = await BankReconciliationService.getBRSReport(companyId, bankLedgerId, asOnDate || endDate || null);
 
     const filteredBookLedgerTransactions = search
       ? bankLedgerTransactions.filter((entry) => {
           const reference = paymentMap.get(String(entry.journalId?._id))?.reference
             || entry.journalId?.referenceNumber
             || entry.journalId?.externalDocNo
+            || entry.referenceNo
             || "";
-          const description = entry.narration || entry.journalId?.narration || "";
+          const description = `${entry.narration || ""} ${entry.journalId?.narration || ""} ${entry.counterpartyName || ""} ${entry.searchableText || ""}`;
           const q = search.toLowerCase();
           return reference.toLowerCase().includes(q) || description.toLowerCase().includes(q);
         })
@@ -271,22 +335,70 @@ export const getReconciliationOverview = async (req, res, next) => {
       enrichBookEntry(entry, paymentMap, allocationsByLedger, invoiceMap, journalLinesByJournalId)
     );
 
+    const totalMatchedBalance = round2(
+      allBankForStats.reduce((sum, tx) => {
+        const total = Math.abs(Number(tx.amount || 0));
+        const allocSum = (allocationsByBank.get(String(tx._id)) || []).reduce(
+          (s, a) => s + Math.abs(Number(a.allocatedAmount || 0)),
+          0
+        );
+        const allocated = Math.min(total, Math.max(Math.abs(Number(tx.allocatedAmount || 0)), allocSum));
+        if (allocated > 0) return sum + allocated;
+        return tx.reconciliationStatus === "MATCHED" ? sum + total : sum;
+      }, 0)
+    );
+
+    const totalUnmatchedBankBalance = round2(
+      allBankForStats.reduce((sum, tx) => {
+        const total = Math.abs(Number(tx.amount || 0));
+        const allocSum = (allocationsByBank.get(String(tx._id)) || []).reduce(
+          (s, a) => s + Math.abs(Number(a.allocatedAmount || 0)),
+          0
+        );
+        const allocated = Math.min(total, Math.max(Math.abs(Number(tx.allocatedAmount || 0)), allocSum));
+        return sum + Math.max(0, total - allocated);
+      }, 0)
+    );
+
+    const totalUnmatchedBookBalance = round2(
+      allLedgerForStats.reduce((sum, tx) => {
+        const total = Math.abs(Number(tx.amount || 0));
+        const allocSum = (allocationsByLedger.get(String(tx._id)) || []).reduce(
+          (s, a) => s + Math.abs(Number(a.allocatedAmount || 0)),
+          0
+        );
+        const allocated = Math.min(total, Math.max(Math.abs(Number(tx.allocatedAmount || 0)), allocSum));
+        return sum + Math.max(0, total - allocated);
+      }, 0)
+    );
+
+    const unmatchedBankCount = allBankForStats.filter((tx) => tx.reconciliationStatus !== "MATCHED").length;
+    const unmatchedBookCount = allLedgerForStats.filter((tx) => tx.reconciliationStatus !== "MATCHED").length;
+
     new ApiResponse({
       statusCode: 200,
       data: {
-        bankTransactions: bankTransactions.map(tx => enrichBankTransaction(tx, allocationsByBank)),
+        bankTransactions: bankTransactions.map(tx => enrichBankTransaction(tx, allocationsByBank, ledgerTxMap)),
         payments: bookEntries, // Keeping key as 'payments' to minimize frontend changes
         openInvoices,
         brs,
+        summaryStats: {
+          matchedBalance: totalMatchedBalance,
+          unmatchedBalance: round2(totalUnmatchedBankBalance + totalUnmatchedBookBalance),
+          unmatchedItems: unmatchedBankCount + unmatchedBookCount,
+          matchedCount: allBankForStats.filter((tx) => tx.reconciliationStatus === "MATCHED").length,
+          totalBankTransactions: allBankForStats.length,
+          totalBookEntries: allLedgerForStats.length,
+        },
         bankSummary: {
-          total: bankTransactions.length,
-          matched: bankTransactions.filter(tx => tx.reconciliationStatus === "MATCHED").length,
-          unmatched: bankTransactions.filter(tx => tx.reconciliationStatus !== "MATCHED").length,
+          total: allBankForStats.length,
+          matched: allBankForStats.filter(tx => tx.reconciliationStatus === "MATCHED").length,
+          unmatched: unmatchedBankCount,
         },
         paymentSummary: {
-          total: bookEntries.length,
-          matched: bookEntries.filter(p => p.reconciliationStatus === "MATCHED").length,
-          unmatched: bookEntries.filter(p => p.reconciliationStatus !== "MATCHED").length,
+          total: allLedgerForStats.length,
+          matched: allLedgerForStats.filter(p => p.reconciliationStatus === "MATCHED").length,
+          unmatched: unmatchedBookCount,
         }
       },
       message: "Overview retrieved",
@@ -575,6 +687,8 @@ export const getMonthlyReconciliationReport = async (req, res) => {
       }
     );
 
+    const brs = await BankReconciliationService.getBRSReport(companyId, bankLedgerId, end ? end.toISOString() : null);
+
     new ApiResponse({
       statusCode: 200,
       data: {
@@ -590,6 +704,7 @@ export const getMonthlyReconciliationReport = async (req, res) => {
           startDate: start ? start.toISOString() : null,
           endDate: end ? end.toISOString() : null,
         },
+        brs,
         summary: reportSummary,
         months,
         details: {
@@ -630,9 +745,29 @@ const normalizeBankDirection = (value) => {
   return "";
 };
 
+const coerceSignedBalance = (value) => {
+  if (value == null || value === "" || String(value).trim() === "-") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? round2(value) : null;
+
+  const text = String(value).trim();
+  if (!text) return null;
+
+  const isNegative = text.startsWith("-") || /\(.*\)/.test(text) || /\b(?:DR|DEBIT)\b/i.test(text);
+  const cleaned = text
+    .replace(/[₹$€£,\s]/g, "")
+    .replace(/[()]/g, "")
+    .replace(/(?:CR|DR|CREDIT|DEBIT)$/i, "")
+    .trim();
+
+  if (!cleaned) return null;
+  const parsed = Number(cleaned);
+  if (!Number.isFinite(parsed)) return null;
+  return isNegative && parsed > 0 ? round2(-parsed) : round2(parsed);
+};
+
 export const importBankTransactions = async (req, res, next) => {
   try {
-    const { companyId, transactions } = req.body;
+    const { companyId, transactions, importBatchId: clientBatchId } = req.body;
     const BankTransaction = await getBankTransactionModel();
 
     if (!companyId) {
@@ -643,9 +778,14 @@ export const importBankTransactions = async (req, res, next) => {
       throw new AppError("At least one bank transaction is required for import", 400);
     }
 
-    const docs = transactions.map((t, index) => {
-      const transactionDate = parseImportDate(t.transactionDate || t.date);
+    const importBatchId = clientBatchId || `IMP-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+    const intraBatchOccurrence = new Map();
+
+    const preparedDocs = transactions.map((t, index) => {
       const valueDate = parseImportDate(t.valueDate);
+      const postedAt = parseImportDate(t.postedAt || t.txnPostedDate || t.transactionDate || t.date);
+      const transactionDate = parseImportDate(t.transactionDate || t.date) || valueDate || postedAt;
+
       const debitAmount = coerceBankValue(t.debitAmount ?? t.debit ?? t.withdrawal ?? t.withdrawals ?? t.drAmount);
       const creditAmount = coerceBankValue(t.creditAmount ?? t.credit ?? t.deposit ?? t.deposits ?? t.crAmount);
       const singleAmount = coerceBankValue(t.amount ?? t.transactionAmount ?? t.netAmount);
@@ -664,8 +804,15 @@ export const importBankTransactions = async (req, res, next) => {
         amount = singleAmount || debitAmount || 0;
       }
 
-      const normalizedNarration = BankReconciliationService.normalizeNarration(t.description || t.particulars || "");
-      const reference = String(t.referenceNumber || t.reference || t.UTR || "").trim().toUpperCase();
+      amount = round2(amount);
+
+      const rawDesc = String(t.description || t.particulars || "").trim();
+      const normalizedNarration = BankReconciliationService.normalizeNarration(rawDesc);
+
+      // Prefer Transaction ID / UTR / valid Instrument No (ignoring "-" placeholders)
+      const primaryRef = sanitizeReference(t.transactionId || t.utr || t.referenceNumber || t.reference || t.UTR);
+      const secondaryRef = sanitizeReference(t.chequeNo || t.instrumentNo);
+      const reference = (primaryRef || secondaryRef).toUpperCase();
 
       if (!transactionDate) {
         throw new AppError(`Invalid transaction date at import row ${index + 1}`, 400);
@@ -677,10 +824,24 @@ export const importBankTransactions = async (req, res, next) => {
         throw new AppError(`Both debit and credit are filled at import row ${index + 1}`, 400);
       }
 
+      const closingBalance = coerceSignedBalance(t.closingBalance ?? t.balance);
+      const dateKey = transactionDate.toISOString().slice(0, 10);
+      const baseFingerprint = `${companyId}|${t.bankLedgerId || ""}|${dateKey}|${direction}|${amount.toFixed(2)}|${reference}|${rawDesc.toUpperCase()}`;
+      const occ = (intraBatchOccurrence.get(baseFingerprint) || 0) + 1;
+      intraBatchOccurrence.set(baseFingerprint, occ);
+      const dedupeHash = crypto
+        .createHash("sha256")
+        .update(`${baseFingerprint}#${occ}`)
+        .digest("hex");
+
       return {
         companyId,
         date: transactionDate,
         transactionDate,
+        valueDate: valueDate || transactionDate,
+        postedAt: postedAt || transactionDate,
+        statementOrder: Number.isFinite(Number(t.statementOrder)) ? Number(t.statementOrder) : transactions.length - index,
+        dedupeHash,
         amount,
         debitAmount: debitAmount || (direction === "DEBIT" ? amount : 0),
         creditAmount: creditAmount || (direction === "CREDIT" ? amount : 0),
@@ -689,12 +850,12 @@ export const importBankTransactions = async (req, res, next) => {
         referenceNo: reference,
         normalizedReference: reference.replace(/[^A-Z0-9]/g, ""),
         reference,
-        description: t.description || "",
-        bankLedgerId: t.bankLedgerId, // Frontend should provide this
-        balance: t.balance ?? t.closingBalance ?? null,
-        closingBalance: t.closingBalance ?? t.balance ?? null,
-        valueDate,
+        description: rawDesc,
+        bankLedgerId: t.bankLedgerId,
+        balance: closingBalance,
+        closingBalance,
         fileName: t.fileName || "",
+        importBatchId,
         originalRowData: t.originalRowData || null,
         normalizedNarration: normalizedNarration.normalizedNarration,
         narrationTokens: normalizedNarration.narrationTokens,
@@ -702,8 +863,10 @@ export const importBankTransactions = async (req, res, next) => {
           ...new Set([
             ...normalizedNarration.extractedReferences,
             reference,
+            secondaryRef ? secondaryRef.toUpperCase() : "",
           ].filter(Boolean)),
         ],
+        allocatedAmount: 0,
         reconciliationStatus: "UNMATCHED",
         isReconciled: false,
         createdBy: req.user?.id,
@@ -711,10 +874,25 @@ export const importBankTransactions = async (req, res, next) => {
       };
     });
 
-    const inserted = await BankTransaction.insertMany(docs);
-    const bankLedgerIds = [...new Set(inserted.map(item => String(item.bankLedgerId)).filter(Boolean))];
+    // Duplicate guard: skip rows already imported in DB (e.g. overlapping statement uploads)
+    const hashes = preparedDocs.map((d) => d.dedupeHash);
+    const existingRows = await BankTransaction.find({
+      companyId,
+      dedupeHash: { $in: hashes },
+    })
+      .select("dedupeHash")
+      .lean();
+    const existingHashSet = new Set(existingRows.map((r) => r.dedupeHash));
+    const docsToInsert = preparedDocs.filter((d) => !existingHashSet.has(d.dedupeHash));
+    const skippedDuplicates = preparedDocs.length - docsToInsert.length;
+
+    const inserted = docsToInsert.length ? await BankTransaction.insertMany(docsToInsert) : [];
+    const bankLedgerIds = [...new Set(inserted.map((item) => String(item.bankLedgerId)).filter(Boolean))];
+    let autoMatchResult = { allocations: [], potentialMatches: [] };
     for (const ledgerId of bankLedgerIds) {
-      await BankReconciliationService.autoReconcileBankLedger(companyId, ledgerId);
+      const resPass = await BankReconciliationService.autoReconcileBankLedger(companyId, ledgerId);
+      autoMatchResult.allocations.push(...(resPass?.allocations || []));
+      autoMatchResult.potentialMatches.push(...(resPass?.potentialMatches || []));
     }
 
     new ApiResponse({
@@ -722,9 +900,15 @@ export const importBankTransactions = async (req, res, next) => {
       data: {
         count: inserted.length,
         importedCount: inserted.length,
+        skippedDuplicates,
+        importBatchId,
+        autoMatchedCount: autoMatchResult.allocations.length,
         bankLedgerIds,
       },
-      message: "Bank statement uploaded successfully",
+      message:
+        skippedDuplicates > 0
+          ? `Imported ${inserted.length} transaction(s), skipped ${skippedDuplicates} duplicate(s)`
+          : `Bank statement uploaded successfully (${inserted.length} rows)`,
     }).send(res);
   } catch (error) {
     return handleControllerError(error, res);
@@ -748,24 +932,29 @@ export const autoReconcileBankTransactions = async (req, res, next) => {
         ];
 
     const exactMatches = [];
+    const potentialMatches = [];
     for (const ledgerId of targetLedgerIds) {
-      const allocations = await BankReconciliationService.autoReconcileBankLedger(companyId, ledgerId);
+      const result = await BankReconciliationService.autoReconcileBankLedger(companyId, ledgerId);
+      const allocations = Array.isArray(result) ? result : result?.allocations || [];
+      const suggestions = Array.isArray(result?.potentialMatches) ? result.potentialMatches : [];
+
       exactMatches.push(...allocations.map((item) => ({
         bankTransactionId: item.bankTransactionId,
         bankLedgerTransactionId: item.bankLedgerTransactionId,
         allocatedAmount: item.allocatedAmount,
       })));
+      potentialMatches.push(...suggestions);
     }
 
     const exactMatchCount = exactMatches.length;
-    const potentialMatchCount = 0;
+    const potentialMatchCount = potentialMatches.length;
     const noMatches = exactMatchCount === 0 && potentialMatchCount === 0;
     
     new ApiResponse({
       statusCode: 200,
       data: {
         exactMatches,
-        potentialMatches: [],
+        potentialMatches,
         noMatches,
         summary: {
           processedLedgerCount: targetLedgerIds.length,
@@ -793,16 +982,41 @@ export const manualReconcileBankTransaction = async (req, res) => {
     const BankTransaction = await getBankTransactionModel();
     const BankLedgerTransaction = await getBankLedgerTransactionModel();
     const Payment = await getPaymentModel();
-    const bankTx = await BankTransaction.findById(bankTransactionId).lean();
+    const bankTx = await BankTransaction.findOne({ _id: bankTransactionId, companyId }).lean();
 
     if (!bankTx) {
       throw new AppError("Bank transaction not found", 404);
     }
 
+    if (!Array.isArray(matches) || matches.length === 0) {
+      throw new AppError("At least one book entry match is required", 400);
+    }
+
+    const existingBankAllocs = await Allocation.find({ bankTransactionId }).lean();
+    let remainingBankAmount = round2(
+      Math.max(
+        0,
+        Math.abs(Number(bankTx.amount || 0)) -
+          existingBankAllocs.reduce((sum, a) => sum + Number(a.allocatedAmount || 0), 0)
+      )
+    );
+
+    const validatedMatches = [];
     for (const m of matches) {
-      const bankLedgerTransactionId = m.paymentId;
-      const ledgerTx = await BankLedgerTransaction.findById(bankLedgerTransactionId).lean();
-      if (!ledgerTx) continue;
+      const bankLedgerTransactionId = m.paymentId || m.bankLedgerTransactionId;
+      const allocAmount = round2(Number(m.allocatedAmount || 0));
+      if (!bankLedgerTransactionId || allocAmount <= 0) {
+        throw new AppError("Each match requires a valid book entry and positive allocation amount", 400);
+      }
+
+      const ledgerTx = await BankLedgerTransaction.findOne({ _id: bankLedgerTransactionId, companyId }).lean();
+      if (!ledgerTx) {
+        throw new AppError("Selected book entry was not found", 404);
+      }
+
+      if (String(ledgerTx.bankLedgerId) !== String(bankTx.bankLedgerId)) {
+        throw new AppError("Book entry belongs to a different bank ledger than the bank transaction", 400);
+      }
 
       if (!BankReconciliationService.areTransactionDirectionsCompatible(bankTx, ledgerTx)) {
         throw new AppError(
@@ -811,38 +1025,53 @@ export const manualReconcileBankTransaction = async (req, res) => {
         );
       }
 
-      const payment = await Payment.findOne({ journalId: ledgerTx.journalId }).lean();
+      const existingLedgerAllocs = await Allocation.find({ bankLedgerTransactionId }).lean();
+      const remainingLedgerAmount = round2(
+        Math.max(
+          0,
+          Math.abs(Number(ledgerTx.amount || 0)) -
+            existingLedgerAllocs.reduce((sum, a) => sum + Number(a.allocatedAmount || 0), 0)
+        )
+      );
+
+      if (allocAmount > remainingLedgerAmount + 0.01) {
+        throw new AppError(
+          `Allocation (${allocAmount}) exceeds unreconciled amount (${remainingLedgerAmount}) on book entry`,
+          400
+        );
+      }
+      if (allocAmount > remainingBankAmount + 0.01) {
+        throw new AppError(
+          `Total allocation exceeds available amount (${remainingBankAmount}) on bank transaction`,
+          400
+        );
+      }
+
+      remainingBankAmount = round2(remainingBankAmount - allocAmount);
+      validatedMatches.push({ ledgerTx, allocAmount });
+    }
+
+    for (const { ledgerTx, allocAmount } of validatedMatches) {
+      const payment = await Payment.findOne({ companyId, journalId: ledgerTx.journalId }).lean();
 
       await Allocation.create({
         companyId,
         bankTransactionId,
         journalId: ledgerTx.journalId,
-        paymentId: payment?._id,
-        bankLedgerTransactionId,
-        allocatedAmount: m.allocatedAmount,
+        paymentId: payment?._id || null,
+        bankLedgerTransactionId: ledgerTx._id,
+        allocatedAmount: allocAmount,
         matchType: "MANUAL",
         note,
         matchedBy: req.user?.id,
       });
-      await BankReconciliationService.syncAllocationStatus(bankTransactionId, bankLedgerTransactionId);
-      
-      // Update associated Payment status if it exists
-      if (payment) {
-        const linkedLedgerTransactions = await BankLedgerTransaction.find({ companyId, journalId: ledgerTx.journalId }).lean();
-        const isFullyReconciled = linkedLedgerTransactions.length > 0
-          && linkedLedgerTransactions.every((item) => item.reconciliationStatus === "MATCHED");
-
-        await Payment.findByIdAndUpdate(payment._id, {
-          reconciliationStatus: isFullyReconciled ? "FULLY_RECONCILED" : "PARTIALLY_RECONCILED",
-          isReconciled: isFullyReconciled,
-        });
-      }
+      await BankReconciliationService.syncAllocationStatus(bankTransactionId, ledgerTx._id);
     }
 
     new ApiResponse({
       statusCode: 200,
       data: null,
-      message: "Manually matched",
+      message: "Manually matched successfully",
     }).send(res);
   } catch (error) {
     return handleControllerError(error, res);
@@ -851,41 +1080,99 @@ export const manualReconcileBankTransaction = async (req, res) => {
 
 export const unlinkReconciliation = async (req, res, next) => {
   try {
-    const { companyId, paymentId, bankTransactionId } = req.body;
+    const { companyId, allocationId, paymentId, bankTransactionId } = req.body;
     const Allocation = await getBankReconciliationAllocationModel();
-    const Payment = await getPaymentModel();
     const BankLedgerTransaction = await getBankLedgerTransactionModel();
 
-    const ledgerTx = await BankLedgerTransaction.findById(paymentId).lean();
-    if (!ledgerTx) throw new AppError("Book entry not found", 404);
+    let alloc = null;
+    if (allocationId) {
+      alloc = await Allocation.findOne({ _id: allocationId, companyId }).lean();
+    } else if (bankTransactionId && paymentId) {
+      alloc = await Allocation.findOne({
+        companyId,
+        bankTransactionId,
+        $or: [{ bankLedgerTransactionId: paymentId }, { _id: mongoose.Types.ObjectId.isValid(paymentId) ? paymentId : null }],
+      }).lean();
+    }
 
-    await Allocation.deleteOne({ 
-      companyId, 
-      bankTransactionId,
-      bankLedgerTransactionId: ledgerTx._id,
-    });
-    await BankReconciliationService.syncAllocationStatus(bankTransactionId, ledgerTx._id);
-
-    const payment = await Payment.findOne({ journalId: ledgerTx.journalId }).lean();
-    if (payment) {
-      const relatedLedgerTransactions = await BankLedgerTransaction.find({ companyId, journalId: ledgerTx.journalId }).lean();
-      const isFullyReconciled = relatedLedgerTransactions.length > 0
-        && relatedLedgerTransactions.every((item) => item.reconciliationStatus === "MATCHED");
-      const isPartiallyReconciled = relatedLedgerTransactions.some((item) => item.reconciliationStatus !== "UNMATCHED");
-
-      await Payment.findByIdAndUpdate(payment._id, {
-        reconciliationStatus: isFullyReconciled
-          ? "FULLY_RECONCILED"
-          : isPartiallyReconciled
-            ? "PARTIALLY_RECONCILED"
-            : "NOT_RECONCILED",
-        isReconciled: isFullyReconciled,
+    if (!alloc) {
+      const ledgerTx = paymentId ? await BankLedgerTransaction.findById(paymentId).lean() : null;
+      if (!ledgerTx) throw new AppError("Reconciliation allocation not found", 404);
+      await Allocation.deleteOne({
+        companyId,
+        bankTransactionId,
+        bankLedgerTransactionId: ledgerTx._id,
       });
+      await BankReconciliationService.syncAllocationStatus(bankTransactionId, ledgerTx._id);
+    } else {
+      await Allocation.deleteOne({ _id: alloc._id, companyId });
+      await BankReconciliationService.syncAllocationStatus(
+        alloc.bankTransactionId,
+        alloc.bankLedgerTransactionId
+      );
     }
 
     new ApiResponse({
       statusCode: 200,
       message: "Unlinked successfully",
+    }).send(res);
+  } catch (error) {
+    return handleControllerError(error, res);
+  }
+};
+
+export const deleteBankTransaction = async (req, res) => {
+  try {
+    const { companyId, bankTransactionId } = req.params;
+    const BankTransaction = await getBankTransactionModel();
+    const Allocation = await getBankReconciliationAllocationModel();
+
+    const bankTx = await BankTransaction.findOne({ _id: bankTransactionId, companyId }).lean();
+    if (!bankTx) {
+      throw new AppError("Bank statement transaction not found", 404);
+    }
+
+    const activeAllocCount = await Allocation.countDocuments({ companyId, bankTransactionId });
+    if (activeAllocCount > 0 || bankTx.reconciliationStatus !== "UNMATCHED") {
+      throw new AppError("Cannot delete a reconciled bank transaction. Unlink its allocations first.", 400);
+    }
+
+    await BankTransaction.deleteOne({ _id: bankTransactionId, companyId });
+
+    new ApiResponse({
+      statusCode: 200,
+      data: { deletedId: bankTransactionId },
+      message: "Bank statement row deleted",
+    }).send(res);
+  } catch (error) {
+    return handleControllerError(error, res);
+  }
+};
+
+export const deleteImportBatch = async (req, res) => {
+  try {
+    const { companyId, importBatchId } = req.params;
+    const BankTransaction = await getBankTransactionModel();
+
+    const unmatchedFilter = { companyId, importBatchId, reconciliationStatus: "UNMATCHED", isReconciled: false };
+    const matchedCount = await BankTransaction.countDocuments({
+      companyId,
+      importBatchId,
+      reconciliationStatus: { $ne: "UNMATCHED" },
+    });
+
+    const result = await BankTransaction.deleteMany(unmatchedFilter);
+
+    new ApiResponse({
+      statusCode: 200,
+      data: {
+        deletedCount: result.deletedCount || 0,
+        skippedReconciledCount: matchedCount,
+      },
+      message:
+        matchedCount > 0
+          ? `Deleted ${result.deletedCount || 0} unmatched row(s); kept ${matchedCount} reconciled row(s)`
+          : `Rolled back ${result.deletedCount || 0} imported row(s)`,
     }).send(res);
   } catch (error) {
     return handleControllerError(error, res);
@@ -911,6 +1198,13 @@ export const createPaymentFromBankTransaction = async (req, res, next) => {
     }).lean();
     if (!bankTransaction) {
       throw new AppError("Selected bank transaction not found for the chosen bank ledger", 404);
+    }
+
+    if (BankReconciliationService.normalizeTransactionType(bankTransaction.type || bankTransaction.direction) !== "CREDIT") {
+      throw new AppError(
+        "Invoice receipts can only be recorded against Bank CREDIT (deposit) rows. Use 'Quick Journal Entry' for withdrawals/expenses.",
+        400
+      );
     }
 
     const result = await recordPaymentForInvoice({
@@ -956,7 +1250,7 @@ export const createPaymentFromBankTransaction = async (req, res, next) => {
       (sum, item) => sum + Number(item.allocatedAmount || 0),
       0
     );
-    let remainingBankAmount = Math.max(0, Number(bankTransaction.amount || 0) - alreadyAllocatedToBank);
+    let remainingBankAmount = Math.max(0, round2(Number(bankTransaction.amount || 0) - alreadyAllocatedToBank));
 
     for (const ledgerTx of compatibleLedgerTransactions) {
       if (remainingBankAmount <= 0) break;
@@ -968,8 +1262,8 @@ export const createPaymentFromBankTransaction = async (req, res, next) => {
         (sum, item) => sum + Number(item.allocatedAmount || 0),
         0
       );
-      const remainingLedgerAmount = Math.max(0, Number(ledgerTx.amount || 0) - alreadyAllocatedToLedger);
-      const allocationAmount = Math.min(remainingBankAmount, remainingLedgerAmount);
+      const remainingLedgerAmount = Math.max(0, round2(Number(ledgerTx.amount || 0) - alreadyAllocatedToLedger));
+      const allocationAmount = round2(Math.min(remainingBankAmount, remainingLedgerAmount));
 
       if (allocationAmount <= 0) continue;
 
@@ -986,7 +1280,7 @@ export const createPaymentFromBankTransaction = async (req, res, next) => {
       });
 
       await BankReconciliationService.syncAllocationStatus(bankTransactionId, ledgerTx._id);
-      remainingBankAmount -= allocationAmount;
+      remainingBankAmount = round2(remainingBankAmount - allocationAmount);
     }
 
     const payment = await Payment.findById(result.payment?._id).populate("journalId").lean();
@@ -1005,12 +1299,208 @@ export const createPaymentFromBankTransaction = async (req, res, next) => {
   }
 };
 
-// Placeholder for BRS report endpoint if separate from overview
+/**
+ * Create & immediately reconcile a missing book journal entry (e.g. Bank Charges,
+ * Interest Earned, Expense Payment, Vendor Payout, or Contra Transfer) from a bank statement row.
+ */
+export const createEntryFromBankTransaction = async (req, res) => {
+  try {
+    const {
+      companyId,
+      bankTransactionId,
+      bankLedgerId,
+      offsetAccountId,
+      amount,
+      date,
+      voucherType,
+      reference,
+      narration,
+      partyName,
+    } = req.body;
+
+    if (!companyId || !bankTransactionId || !bankLedgerId || !offsetAccountId) {
+      throw new AppError(
+        "companyId, bankTransactionId, bankLedgerId, and offsetAccountId are required",
+        400
+      );
+    }
+
+    if (String(bankLedgerId) === String(offsetAccountId)) {
+      throw new AppError("Counterparty/offset account must differ from the bank ledger", 400);
+    }
+
+    const Account = await getAccountModel();
+    const BankTransaction = await getBankTransactionModel();
+    const Journal = await getJournalModel();
+    const JournalLine = await getJournalLineModel();
+    const BankLedgerTransaction = await getBankLedgerTransactionModel();
+    const Allocation = await getBankReconciliationAllocationModel();
+
+    const bankTx = await BankTransaction.findOne({
+      _id: bankTransactionId,
+      companyId,
+      bankLedgerId,
+    }).lean();
+    if (!bankTx) {
+      throw new AppError("Selected bank transaction not found for the chosen bank ledger", 404);
+    }
+
+    const [bankAccount, offsetAccount] = await Promise.all([
+      Account.findOne({ _id: bankLedgerId, companyId }).lean(),
+      Account.findOne({ _id: offsetAccountId, companyId }).lean(),
+    ]);
+    if (!bankAccount) throw new AppError("Bank account not found", 404);
+    if (!offsetAccount) throw new AppError("Offset ledger account not found", 404);
+
+    const existingAllocs = await Allocation.find({ bankTransactionId }).lean();
+    const alreadyAllocated = existingAllocs.reduce((sum, item) => sum + Number(item.allocatedAmount || 0), 0);
+    const availableBankAmount = round2(Math.max(0, Math.abs(Number(bankTx.amount || 0)) - alreadyAllocated));
+
+    const entryAmount = round2(Number(amount || availableBankAmount));
+    if (!entryAmount || entryAmount <= 0) {
+      throw new AppError("Entry amount must be greater than zero", 400);
+    }
+    if (entryAmount > availableBankAmount + 0.01) {
+      throw new AppError(
+        `Entry amount (${entryAmount}) exceeds available bank transaction balance (${availableBankAmount})`,
+        400
+      );
+    }
+
+    const bankDir = BankReconciliationService.normalizeTransactionType(bankTx.type || bankTx.direction);
+    const isOffsetCashOrBank = /bank|cash/i.test(offsetAccount.groupName || "");
+    const resolvedVoucherType =
+      voucherType && ["PAYMENT", "RECEIPT", "CONTRA", "JOURNAL"].includes(voucherType.toUpperCase())
+        ? voucherType.toUpperCase()
+        : isOffsetCashOrBank
+          ? "CONTRA"
+          : bankDir === "CREDIT"
+            ? "RECEIPT"
+            : "PAYMENT";
+
+    const entryDate = parseImportDate(date) || bankTx.date || bankTx.transactionDate || new Date();
+    const entryRef = sanitizeReference(reference || bankTx.referenceNo || bankTx.reference);
+    const entryNarration =
+      String(narration || "").trim() ||
+      bankTx.description ||
+      `${resolvedVoucherType} recorded from bank statement`;
+
+    const journalNumber = `BRS-${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+    const userId = req.user?.id || req.user?._id?.toString() || "System";
+
+    // Bank statement CREDIT = Money IN -> Dr Bank, Cr Offset
+    // Bank statement DEBIT = Money OUT -> Dr Offset, Cr Bank
+    const bankLine = {
+      accountId: bankAccount._id,
+      accountCode: bankAccount.code,
+      accountName: bankAccount.name,
+      companyId,
+      debitAmount: bankDir === "CREDIT" ? entryAmount : 0,
+      creditAmount: bankDir === "DEBIT" ? entryAmount : 0,
+      description: entryNarration,
+      bankReference: entryRef,
+      paymentReference: entryRef,
+      counterpartyName: partyName || offsetAccount.partyName || offsetAccount.name,
+      lineNumber: 1,
+    };
+
+    const offsetLine = {
+      accountId: offsetAccount._id,
+      accountCode: offsetAccount.code,
+      accountName: offsetAccount.name,
+      companyId,
+      debitAmount: bankDir === "DEBIT" ? entryAmount : 0,
+      creditAmount: bankDir === "CREDIT" ? entryAmount : 0,
+      description: entryNarration,
+      bankReference: entryRef,
+      paymentReference: entryRef,
+      counterpartyName: partyName || offsetAccount.partyName || offsetAccount.name,
+      linkedToClientId: offsetAccount.linkedClientId || null,
+      linkedToVendorId: offsetAccount.linkedVendorId || null,
+      lineNumber: 2,
+    };
+
+    const createdJournal = await Journal.create({
+      number: journalNumber,
+      voucherType: resolvedVoucherType,
+      date: entryDate,
+      referenceNumber: entryRef,
+      bankReference: entryRef,
+      paymentReference: entryRef,
+      narration: entryNarration,
+      counterpartyName: partyName || offsetAccount.partyName || offsetAccount.name,
+      partyName: partyName || offsetAccount.partyName || offsetAccount.name,
+      companyId,
+      sourceType: "ADJUSTMENT",
+      totalDebit: entryAmount,
+      totalCredit: entryAmount,
+      status: "Posted",
+      approvalStatus: "Approved",
+      approvedBy: userId,
+      approvalDate: new Date(),
+      createdBy: userId,
+    });
+
+    await JournalLine.insertMany([
+      { ...bankLine, journalId: createdJournal._id },
+      { ...offsetLine, journalId: createdJournal._id },
+    ]);
+
+    await BankReconciliationService.ensureBankLedgerTransactionsForAccount(companyId, bankLedgerId);
+
+    const ledgerTx = await BankLedgerTransaction.findOne({
+      companyId,
+      bankLedgerId,
+      journalId: createdJournal._id,
+    }).lean();
+
+    if (ledgerTx) {
+      await Allocation.create({
+        companyId,
+        bankTransactionId,
+        journalId: createdJournal._id,
+        bankLedgerTransactionId: ledgerTx._id,
+        allocatedAmount: entryAmount,
+        matchType: "MANUAL",
+        note: `Quick entry recorded & reconciled (${offsetAccount.name})`,
+        matchedBy: userId,
+      });
+      await BankReconciliationService.syncAllocationStatus(bankTransactionId, ledgerTx._id);
+    }
+
+    await createAuditLog({
+      companyId,
+      entityType: "Journal",
+      entityId: String(createdJournal._id),
+      action: "CREATE_FROM_BRS",
+      userId,
+      changes: {
+        bankTransactionId,
+        offsetAccountId,
+        amount: entryAmount,
+        voucherType: resolvedVoucherType,
+      },
+      description: `Created ${resolvedVoucherType} journal ${journalNumber} directly from bank reconciliation`,
+    });
+
+    new ApiResponse({
+      statusCode: 201,
+      data: {
+        journal: createdJournal,
+        bankLedgerTransactionId: ledgerTx?._id || null,
+      },
+      message: `${resolvedVoucherType} entry created and reconciled`,
+    }).send(res);
+  } catch (error) {
+    return handleControllerError(error, res);
+  }
+};
+
 export const getBankReconciliationStatement = async (req, res, next) => {
   try {
     const { companyId } = req.params;
-    const { bankLedgerId } = req.query;
-    const brs = await BankReconciliationService.getBRSReport(companyId, bankLedgerId);
+    const { bankLedgerId, asOnDate } = req.query;
+    const brs = await BankReconciliationService.getBRSReport(companyId, bankLedgerId, asOnDate || null);
     new ApiResponse({ statusCode: 200, data: brs }).send(res);
   } catch (error) {
     return handleControllerError(error, res);

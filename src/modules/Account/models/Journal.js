@@ -35,7 +35,7 @@ const journalSchema = new mongoose.Schema(
     },
     sourceType: {
       type: String,
-      enum: ["MANUAL", "INVOICE", "PAYMENT", "ADJUSTMENT", "EXCEL", "REVERSAL", "HRMS_PAYROLL", "HRMS_CLAIM", "HRMS_SETTLEMENT"],
+      enum: ["MANUAL", "INVOICE", "PAYMENT", "ADJUSTMENT", "EXCEL", "REVERSAL", "HRMS_PAYROLL", "HRMS_CLAIM", "HRMS_SETTLEMENT", "HRMS_CLAIM_SETTLEMENT"],
       default: "MANUAL",
     },
     sourceId: String,
@@ -91,6 +91,8 @@ const journalSchema = new mongoose.Schema(
 // Auto-reconciliation hook
 journalSchema.post("save", async function (doc) {
   try {
+    // If saved inside an active transaction, callers trigger reconciliation after commit
+    if (doc.$session?.()) return;
     if (["Posted", "Approved"].includes(doc.status)) {
       const { BankReconciliationService } = await import("../services/bankReconciliationService.js");
       const { getJournalLineModel } = await import("./JournalLine.js");

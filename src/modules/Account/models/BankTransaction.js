@@ -23,6 +23,19 @@ const bankTransactionSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    postedAt: {
+      type: Date,
+      default: null,
+    },
+    statementOrder: {
+      type: Number,
+      default: 0,
+    },
+    dedupeHash: {
+      type: String,
+      default: "",
+      index: true,
+    },
     amount: {
       type: Number,
       required: [true, "Amount is required"],
@@ -119,6 +132,11 @@ const bankTransactionSchema = new mongoose.Schema(
       default: "UNMATCHED",
       index: true,
     },
+    allocatedAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     matchSuggestions: [
       {
         paymentId: String,
@@ -128,7 +146,13 @@ const bankTransactionSchema = new mongoose.Schema(
           enum: ["EXACT", "POTENTIAL", "PARTIAL"],
           default: "POTENTIAL",
         },
+        reference: String,
+        amount: Number,
+        date: Date,
+        narration: String,
         reasons: [String],
+        failures: [String],
+        sharedTokens: [String],
       },
     ],
     createdBy: {

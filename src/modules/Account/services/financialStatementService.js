@@ -17,7 +17,11 @@ export const getFinancialYearStartDate = (date) => {
 export const calculateNetProfit = (totalRevenue, totalExpenses) =>
   totalRevenue - totalExpenses;
 
-export const addProfitLossToReserves = (equityGroups, netProfit) => {
+export const addProfitLossToReserves = (
+  equityGroups,
+  netProfit,
+  label = "Profit / (Loss) for the period"
+) => {
   if (!Number.isFinite(netProfit)) {
     throw new AppError("Net profit or loss must be a finite number", 500, "addProfitLossToReserves");
   }
@@ -29,16 +33,16 @@ export const addProfitLossToReserves = (equityGroups, netProfit) => {
   const group = equityGroups[groupName] || { total: 0, items: [], lineItems: {} };
   const lineItem = group.lineItems[lineItemName] || { total: 0, items: [] };
   const adjustment = {
-    label: "Profit / (Loss) for the period",
+    label,
     groupName,
     scheduleLineItem: lineItemName,
     amount: netProfit,
   };
 
-  lineItem.total += netProfit;
+  lineItem.total = round2(lineItem.total + netProfit);
   lineItem.items.push(adjustment);
   group.lineItems[lineItemName] = lineItem;
-  group.total += netProfit;
+  group.total = round2(group.total + netProfit);
   group.items.push(adjustment);
   equityGroups[groupName] = group;
 
@@ -67,12 +71,25 @@ export const findUnmappedScheduleAccounts = (accounts) =>
       groupNature: account.groupNature,
     }));
 
+const round2 = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
+
+export const getSignedTrialBalanceAccountAmount = (account = {}) => {
+  const debit = Number(account.closingDebit || 0);
+  const credit = Number(account.closingCredit || 0);
+
+  if (account.scheduleMainHead === "Assets" || account.groupNature === "Asset") {
+    return round2(debit - credit);
+  }
+
+  return round2(credit - debit);
+};
+
 export const calculateBalanceSheetTotals = (assets, liabilities, equity) => {
-  const totalAssets = assets.reduce((sum, account) => sum + account.amount, 0);
-  const totalLiabilities = liabilities.reduce((sum, account) => sum + account.amount, 0);
-  const totalEquity = equity.reduce((sum, account) => sum + account.amount, 0);
-  const totalEquityAndLiabilities = totalLiabilities + totalEquity;
-  const difference = totalAssets - totalEquityAndLiabilities;
+  const totalAssets = round2(assets.reduce((sum, account) => sum + Number(account.amount || 0), 0));
+  const totalLiabilities = round2(liabilities.reduce((sum, account) => sum + Number(account.amount || 0), 0));
+  const totalEquity = round2(equity.reduce((sum, account) => sum + Number(account.amount || 0), 0));
+  const totalEquityAndLiabilities = round2(totalLiabilities + totalEquity);
+  const difference = round2(totalAssets - totalEquityAndLiabilities);
 
   return {
     totalAssets,
@@ -148,7 +165,7 @@ export const getBalanceSheet = async (companyId, asOfDate, options = {}) => {
       partyName: account.partyName,
       scheduleGroup: account.scheduleGroup,
       scheduleLineItem: account.scheduleLineItem,
-      amount: account.closingDebit || account.closingCredit || 0,
+      amount: getSignedTrialBalanceAccountAmount(account),
     };
 
     switch (account.scheduleMainHead) {
@@ -227,15 +244,40 @@ export const getBalanceSheet = async (companyId, asOfDate, options = {}) => {
     groupEquity[group].lineItems[lineItem].total += eq.amount;
   }
 
+  const periodProfit = round2(profitAndLoss.profitAndLoss.netProfitBeforeTax);
+  const cumulativePLProfit = round2(
+    trialBalance.accounts.reduce((sum, account) => {
+      if (account.groupNature === "Income") {
+        return sum + ((account.closingCredit || 0) - (account.closingDebit || 0));
+      }
+      if (account.groupNature === "Expense") {
+        return sum - ((account.closingDebit || 0) - (account.closingCredit || 0));
+      }
+      return sum;
+    }, 0)
+  );
+  const priorUnclosedProfit = round2(cumulativePLProfit - periodProfit);
+
   const profitTransferredToReserves = addProfitLossToReserves(
     groupEquity,
-    profitAndLoss.profitAndLoss.netProfitBeforeTax
+    periodProfit
   );
 
-  const totals = calculateBalanceSheetTotals(assets, liabilities, [
+  if (Math.abs(priorUnclosedProfit) >= 0.01) {
+    addProfitLossToReserves(
+      groupEquity,
+      priorUnclosedProfit,
+      "Retained Earnings / Prior Period Profit (Unclosed)"
+    );
+  }
+
+  const equityWithProfit = [
     ...equity,
     { amount: profitTransferredToReserves },
-  ]);
+    ...(Math.abs(priorUnclosedProfit) >= 0.01 ? [{ amount: priorUnclosedProfit }] : []),
+  ];
+
+  const totals = calculateBalanceSheetTotals(assets, liabilities, equityWithProfit);
 
   const balanceSheet = {
     companyId,
@@ -329,10 +371,10 @@ export const getProfitAndLoss = async (companyId, startDate, endDate, options = 
     };
 
     if (account.groupNature === "Income") {
-      accountLine.amount = account.periodCredit || 0;
+      accountLine.amount = round2((account.periodCredit || 0) - (account.periodDebit || 0));
       revenue.push(accountLine);
     } else if (account.groupNature === "Expense") {
-      accountLine.amount = account.periodDebit || 0;
+      accountLine.amount = round2((account.periodDebit || 0) - (account.periodCredit || 0));
       expenses.push(accountLine);
     }
   }

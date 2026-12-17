@@ -17,6 +17,7 @@ import {
   toMinorUnits,
 } from "../services/hrmsIntegrationRules.js";
 import { signIntegrationRequest } from "../../../middlewares/hrmsIntegrationAuth.js";
+import { BankReconciliationService } from "../services/bankReconciliationService.js";
 
 /**
  * Notifies HRMS that payroll dues have been settled in Accounting software.
@@ -1007,6 +1008,15 @@ export const postPayrollSettlement = async (req, res, next) => {
         createdJournal = journal;
       });
 
+      if (createdJournal?._id) {
+        try {
+          const committedLines = await JournalLine.find({ journalId: createdJournal._id }).lean();
+          await BankReconciliationService.processJournalForReconciliation(createdJournal, committedLines, companyId);
+        } catch (recErr) {
+          console.error("[Accounting Integration] Post-settlement reconciliation hook warning:", recErr.message);
+        }
+      }
+
       return res.status(201).json({
         success: true,
         status: "POSTED",
@@ -1192,11 +1202,14 @@ export const postClaimSettlement = async (req, res, next) => {
               paymentReference: bankRef,
               bankReference: bankRef,
               narration: `HRMS Claim disbursement ${bankRef}`,
-              sourceType: "HRMS_CLAIM_SETTLEMENT",
+              sourceType: "HRMS_SETTLEMENT",
               sourceId: body.eventId,
               companyId,
-              isApproved: true,
+              status: "Posted",
+              approvalStatus: "Approved",
               approvedBy: "HRMS Settlement Integration",
+              approvalDate: new Date(),
+              createdBy: "HRMS Settlement Integration",
               totalDebit: totalMinorUnits / 100,
               totalCredit: totalMinorUnits / 100,
             },
@@ -1270,6 +1283,15 @@ export const postClaimSettlement = async (req, res, next) => {
     }
 
     console.log(`[Accounting Integration] Posted CLAIM_SETTLEMENT journal: ${createdJournal?.number} (${createdJournal?._id}) for event ${body.eventId}`);
+
+    if (createdJournal?._id) {
+      try {
+        const committedLines = await JournalLine.find({ journalId: createdJournal._id }).lean();
+        await BankReconciliationService.processJournalForReconciliation(createdJournal, committedLines, companyId);
+      } catch (recErr) {
+        console.error("[Accounting Integration] Post-claim-settlement reconciliation hook warning:", recErr.message);
+      }
+    }
 
     return res.status(201).json({
       success: true,
@@ -2090,6 +2112,18 @@ export const createSettlement = async (req, res, next) => {
       });
     } finally {
       await session.endSession();
+    }
+
+    if (journal?._id) {
+      try {
+        const committedJournal = await Journal.findById(journal._id).lean();
+        const committedLines = await JournalLine.find({ journalId: journal._id }).lean();
+        if (committedJournal) {
+          await BankReconciliationService.processJournalForReconciliation(committedJournal, committedLines, companyId);
+        }
+      } catch (recErr) {
+        console.error("[Accounting Integration] Create settlement reconciliation hook warning:", recErr.message);
+      }
     }
 
     // If this was a PAYROLL settlement, notify HRMS to mark the payroll tracker as Paid!

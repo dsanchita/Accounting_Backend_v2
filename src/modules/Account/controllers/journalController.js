@@ -211,6 +211,13 @@ const applyJournalUpdate = async (id, payload, userId) => {
 
   await updateJournalRepo(id, updateData);
   const updatedJournal = await getJournalByIdRepo(id);
+  if (updatedJournal && ["Posted", "Approved"].includes(updatedJournal.status) && !updatedJournal.isDeleted) {
+    await BankReconciliationService.ensureBankLedgerTransactionsForJournal(
+      updatedJournal,
+      updatedJournal.lines || [],
+      companyId
+    );
+  }
 
   return { updatedJournal, updateData, oldJournal };
 };
@@ -420,6 +427,7 @@ export const deleteJournal = async (req, res, next) => {
 
     const journal = await getJournalByIdRepo(id);
 
+    await BankReconciliationService.cleanupJournalReconciliation(journal.companyId, id);
     await deleteJournalLinesByJournalRepo(id);
     await deleteJournalRepo(id);
 
@@ -539,6 +547,7 @@ export const rejectJournal = async (req, res, next) => {
     };
 
     const rejectedJournal = await updateJournalRepo(id, updateData);
+    await BankReconciliationService.cleanupJournalReconciliation(journal.companyId, id);
 
     await createAuditLog({
       userId: req.user?.id,
@@ -746,13 +755,17 @@ export const updateJournalApprovalRequest = async (req, res, next) => {
 
     if (status === "approved") {
       if (approvalRequest.type === "delete") {
+        const targetJournal = await getJournalByIdRepo(approvalRequest.journalId).catch(() => null);
+        if (targetJournal) {
+          await BankReconciliationService.cleanupJournalReconciliation(targetJournal.companyId, approvalRequest.journalId);
+        }
         await deleteJournalLinesByJournalRepo(approvalRequest.journalId);
         await deleteJournalRepo(approvalRequest.journalId);
       } else if (approvalRequest.type === "edit" && approvalRequest.requestedPayload) {
         const payload = { ...approvalRequest.requestedPayload };
         delete payload.companyId;
         delete payload.requestComment;
-        await updateJournalRepo(approvalRequest.journalId, payload);
+        await applyJournalUpdate(approvalRequest.journalId, payload, req.user?.id);
       }
     }
 
