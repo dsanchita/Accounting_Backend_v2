@@ -1980,6 +1980,9 @@ export const createSettlement = async (req, res, next) => {
       status: { $in: ["OPEN", "PARTIAL"] },
     }).lean();
     if (payables.length !== allocations.length) {
+      const foundIds = new Set(payables.map((p) => String(p._id)));
+      const missingIds = payableIds.filter((id) => !foundIds.has(id));
+      console.warn("[createSettlement] 422 open payable mismatch:", { companyId, settlementType, missingIds, requestedCount: allocations.length, foundCount: payables.length });
       return res.status(422).json({ success: false, message: "One or more selected payable items are not open for this company/type" });
     }
     const payableById = new Map(payables.map((item) => [String(item._id), item]));
@@ -2030,7 +2033,7 @@ export const createSettlement = async (req, res, next) => {
           narration: `${settlementType === "PAYROLL" ? "Salary" : "Claim"} settlement`,
           companyId,
           sourceType: "HRMS_SETTLEMENT",
-          sourceId: eventId,
+          sourceId: resolvedEventId,
           totalDebit: totalMinorUnits / 100,
           totalCredit: totalMinorUnits / 100,
           status: "Draft",
