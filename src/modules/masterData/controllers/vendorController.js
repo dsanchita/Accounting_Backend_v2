@@ -11,6 +11,7 @@ import ApiResponse from "../../../utils/ApiResponse.js";
 import AppError from "../../../utils/AppError.js";
 import { createAuditLog } from "../../../utils/createAuditLog.js";
 import { normalizeEntityPayload } from "../utils/entityMasterData.js";
+import { getVendorFinancialSummaries } from "../services/partyFinancialSummaryService.js";
 
 // Generate vendorCode
 const generateVendorCode = () => {
@@ -253,6 +254,25 @@ export const searchVendorsController = async (req, res, next) => {
     return new ApiResponse({
       message: "Vendors searched successfully",
       data: vendors,
+    }).send(res);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getVendorFinancialSummaryController = async (req, res, next) => {
+  try {
+    const { companyId } = req.params;
+    const { vendorId } = req.query;
+    if (!companyId) {
+      throw new AppError("companyId is required", 400, "getVendorFinancialSummaryController");
+    }
+
+    const result = await getVendorFinancialSummaries(companyId, vendorId || null);
+
+    return new ApiResponse({
+      message: "Vendor financial summary fetched successfully",
+      data: result,
     }).send(res);
   } catch (error) {
     next(error);

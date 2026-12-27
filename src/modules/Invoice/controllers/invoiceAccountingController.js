@@ -1,3 +1,6 @@
+import path from "path";
+import fs from "fs";
+import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import ApiResponse from "../../../utils/ApiResponse.js";
 import AppError from "../../../utils/AppError.js";
@@ -9,6 +12,11 @@ import { createJournalRepo, getJournalByIdRepo } from "../../Account/repos/journ
 import { createMultipleJournalLinesRepo } from "../../Account/repos/journalLineRepo.js";
 import { getAccountModel } from "../../Account/models/Account.js";
 import { getGroupModel } from "../../Account/models/Group.js";
+import { BankReconciliationService } from "../../Account/services/bankReconciliationService.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PAYMENT_UPLOADS_DIR = path.resolve(__dirname, "../../../uploads");
 import {
   deriveLedgerPropertiesFromGroup,
   deriveSubTypeFromScheduleGroup,
@@ -676,6 +684,7 @@ export const recordPaymentForInvoice = async ({
   amountPaid,
   tdsAmount,
   paymentDate,
+  postingDate,
   reference,
   notes,
   paymentMode,
@@ -685,6 +694,7 @@ export const recordPaymentForInvoice = async ({
   bankLedgerId,
   expectedAmount,
   adjustmentSource,
+  proofDocuments = [],
   userId,
   reqUser = {},
 }) => {
@@ -834,14 +844,17 @@ export const recordPaymentForInvoice = async ({
     linkedToClientId: clientId || invoice.billTo?.clientId || null,
   });
 
+  const effectivePaymentDate = paymentDate ? new Date(paymentDate) : new Date();
+  const effectivePostingDate = postingDate ? new Date(postingDate) : new Date();
+
   const paymentJournal = await createJournalWithLines({
     journalData: {
       number: generateDocumentNumber("RCV", companyId),
       voucherType: "RECEIPT",
-      date: paymentDate ? new Date(paymentDate) : new Date(),
+      date: effectivePostingDate,
       referenceNumber: reference || invoice.invoiceNo,
       externalDocNo: invoice.invoiceNo,
-      narration: `Receipt posted for invoice ${invoice.invoiceNo}`,
+      narration: `Receipt posted for invoice ${invoice.invoiceNo} (Paid: ${effectivePaymentDate.toISOString().slice(0, 10)})`,
       companyId: normalizeCompanyId(companyId),
       sourceType: "PAYMENT",
       sourceId: String(invoice._id),
@@ -858,6 +871,23 @@ export const recordPaymentForInvoice = async ({
     lines: paymentJournalLines,
   });
 
+  try {
+    const { getJournalLineModel } = await import("../../Account/models/JournalLine.js");
+    const JournalLine = await getJournalLineModel();
+    const committedLines = await JournalLine.find({ journalId: paymentJournal._id }).lean();
+    await BankReconciliationService.processJournalForReconciliation(paymentJournal, committedLines, normalizeCompanyId(companyId));
+  } catch (recErr) {
+    console.warn("[recordPaymentForInvoice] Reconciliation sync warning:", recErr.message);
+  }
+
+  const normalizedProofDocuments = (proofDocuments || []).map((doc) => ({
+    filename: doc.filename,
+    originalName: doc.originalname || doc.originalName || doc.filename,
+    mimetype: doc.mimetype || "",
+    size: Number(doc.size || 0),
+    uploadedAt: new Date(),
+  }));
+
   const paymentRecord = await createPaymentRepo({
     invoiceId: String(invoice._id),
     companyId: normalizeCompanyId(companyId),
@@ -873,7 +903,9 @@ export const recordPaymentForInvoice = async ({
     tdsSection: tdsSection || "",
     grossAmount,
     paymentMode: paymentMode || "BANK_TRANSFER",
-    paymentDate: paymentDate ? new Date(paymentDate) : new Date(),
+    paymentDate: effectivePaymentDate,
+    postingDate: effectivePostingDate,
+    proofDocuments: normalizedProofDocuments,
     reference: reference || "",
     notes: notes || "",
     status: "COMPLETED",
@@ -882,13 +914,16 @@ export const recordPaymentForInvoice = async ({
     updatedBy: userId,
   });
 
-  const newRemaining = Math.max(0, getOutstandingAmount(invoice) - expectedSettlementAmount);
-  const totalSettled = Number(invoice.paidAmount || 0) + expectedSettlementAmount + Number(invoice.tdsAmount || 0) + normalizedTdsAmount;
-  
+  const newPaidAmount = Number(invoice.paidAmount || 0) + expectedSettlementAmount;
+  const newTdsAmount = Number(invoice.tdsAmount || 0) + normalizedTdsAmount;
+  const newNetPayable = Math.max(0, Number(invoice.invoiceAmount || invoice.amountDue || 0) - newTdsAmount);
+  const newRemaining = Math.max(0, roundMoney(newNetPayable - newPaidAmount));
+  const totalSettled = newPaidAmount + newTdsAmount;
+
   const updatedInvoice = await updateInvoiceRepo(invoice._id, {
-    paidAmount: Number(invoice.paidAmount || 0) + expectedSettlementAmount,
-    tdsAmount: Number(invoice.tdsAmount || 0) + normalizedTdsAmount,
-    netPayable: getInvoiceSettlementAmount(invoice),
+    paidAmount: newPaidAmount,
+    tdsAmount: newTdsAmount,
+    netPayable: newNetPayable,
     remainingAmount: newRemaining,
     status: newRemaining < 0.01 ? "PAID" : totalSettled > 0 ? "PARTIALLY_PAID" : invoice.status,
     isFullyPaid: newRemaining < 0.01,
@@ -1201,6 +1236,7 @@ export const recordInvoicePayment = async (req, res, next) => {
       tdsSection,
       paymentMode,
       paymentDate,
+      postingDate,
       reference,
       notes,
       bankLedgerId,
@@ -1222,11 +1258,13 @@ export const recordInvoicePayment = async (req, res, next) => {
       tdsSection,
       paymentMode,
       paymentDate,
+      postingDate,
       reference,
       notes,
       bankLedgerId,
       expectedAmount,
       adjustmentSource,
+      proofDocuments: Array.isArray(req.files) ? req.files : [],
       userId: getUserId(req),
       reqUser: req.user || {},
     });
@@ -1239,6 +1277,75 @@ export const recordInvoicePayment = async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+};
+
+export const downloadPaymentProof = async (req, res, next) => {
+  try {
+    const { companyId, paymentId, filename } = req.params;
+    const safeFilename = path.basename(String(filename || ""));
+    if (!safeFilename) {
+      throw new AppError("Proof filename is required", 400, "downloadPaymentProof");
+    }
+
+    const Payment = await (await import("../../Account/models/Payment.js")).getPaymentModel();
+    const payment = await Payment.findById(paymentId).lean();
+    if (!payment) {
+      throw new AppError("Payment not found", 404, "downloadPaymentProof");
+    }
+    if (normalizeCompanyId(payment.companyId) !== normalizeCompanyId(companyId)) {
+      throw new AppError("Payment does not belong to this company", 403, "downloadPaymentProof");
+    }
+
+    const proof = (payment.proofDocuments || []).find(
+      (doc) => path.basename(String(doc.filename || "")) === safeFilename
+    );
+    if (!proof) {
+      throw new AppError("Payment proof attachment not found", 404, "downloadPaymentProof");
+    }
+
+    const filePath = path.join(PAYMENT_UPLOADS_DIR, safeFilename);
+    if (!fs.existsSync(filePath)) {
+      throw new AppError("Proof file is missing on server", 404, "downloadPaymentProof");
+    }
+
+    if (proof.mimetype) res.type(proof.mimetype);
+    return res.sendFile(filePath);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Calculate updated invoice balances and payment status when a single payment is reversed.
+ */
+export const computeInvoiceReversalBalances = ({ invoice = {}, payment = {} } = {}) => {
+  const settledAmount = Number(payment.originalAmount || payment.amountPaid || 0);
+  const tdsReversed = Number(payment.tdsAmount || 0);
+  const newPaidAmount = Math.max(0, roundMoney(Number(invoice.paidAmount || 0) - settledAmount));
+  const newTdsAmount = Math.max(0, roundMoney(Number(invoice.tdsAmount || 0) - tdsReversed));
+  const newNetPayable = Math.max(
+    0,
+    roundMoney(Number(invoice.invoiceAmount || invoice.amountDue || 0) - newTdsAmount)
+  );
+  const newRemaining = Math.max(0, roundMoney(newNetPayable - newPaidAmount));
+
+  let newStatus = invoice.status;
+  if (newPaidAmount <= 0.009 && newTdsAmount <= 0.009) {
+    newStatus = "POSTED";
+  } else if (newRemaining > 0.01) {
+    newStatus = "PARTIALLY_PAID";
+  } else {
+    newStatus = "PAID";
+  }
+
+  return {
+    newPaidAmount,
+    newTdsAmount,
+    newNetPayable,
+    newRemaining,
+    newStatus,
+    isFullyPaid: newRemaining < 0.01,
+  };
 };
 
 export const reverseInvoicePayment = async (req, res, next) => {
@@ -1325,22 +1432,15 @@ export const reverseInvoicePayment = async (req, res, next) => {
       { new: true }
     ).lean();
 
-    // Roll back invoice paidAmount / remainingAmount / status
-    const settledAmount = Number(payment.originalAmount || payment.amountPaid || 0);
-    const tdsReversed   = Number(payment.tdsAmount || 0);
-    const newPaidAmount = Math.max(0, Number(invoice.paidAmount || 0) - settledAmount);
-    const newTdsAmount  = Math.max(0, Number(invoice.tdsAmount || 0) - tdsReversed);
-    const invoiceSettlement = getInvoiceSettlementAmount(invoice);
-    const newRemaining  = Math.max(0, invoiceSettlement - newPaidAmount);
-
-    let newStatus = invoice.status;
-    if (newPaidAmount <= 0) {
-      newStatus = "POSTED";
-    } else if (newRemaining > 0.01) {
-      newStatus = "PARTIALLY_PAID";
-    } else {
-      newStatus = "PAID";
-    }
+    // Roll back invoice paidAmount / tdsAmount / netPayable / remainingAmount / status
+    const {
+      newPaidAmount,
+      newTdsAmount,
+      newNetPayable,
+      newRemaining,
+      newStatus,
+      isFullyPaid,
+    } = computeInvoiceReversalBalances({ invoice, payment });
 
     // Keep the reversed payment in paymentIds so it remains visible in payment history.
     // The isReversed flag on the Payment document marks it as reversed.
@@ -1350,12 +1450,24 @@ export const reverseInvoicePayment = async (req, res, next) => {
     const updatedInvoice = await updateInvoiceRepo(invoice._id, {
       paidAmount: newPaidAmount,
       tdsAmount: newTdsAmount,
+      netPayable: newNetPayable,
       remainingAmount: newRemaining,
       status: newStatus,
-      isFullyPaid: newRemaining < 0.01,
+      isFullyPaid,
       paymentIds: updatedPaymentIds,
       updatedBy: userId,
     });
+
+    try {
+      const committedReversalLines = await JournalLine.find({ journalId: reversalJournal._id }).lean();
+      await BankReconciliationService.processJournalForReconciliation(
+        reversalJournal,
+        committedReversalLines,
+        normalizeCompanyId(companyId)
+      );
+    } catch (recErr) {
+      console.warn("[reverseInvoicePayment] Reconciliation sync warning:", recErr.message);
+    }
 
     if (invoice.linkedPO) {
       await syncPurchaseOrderFromInvoicesRepo(invoice.linkedPO, userId);

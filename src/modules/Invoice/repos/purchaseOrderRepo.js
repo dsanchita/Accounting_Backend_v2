@@ -133,6 +133,7 @@ export const getPurchaseOrderByIdRepo = async (id) => {
 export const getPurchaseOrdersRepo = async (filter = {}, options = {}) => {
   try {
     const PurchaseOrder = await getPurchaseOrderModel();
+    const Invoice = await getInvoiceModel();
     const { sort = { poDate: -1 }, limit = 0, skip = 0 } = options;
 
     let pos = await PurchaseOrder.find(filter)
@@ -141,10 +142,41 @@ export const getPurchaseOrdersRepo = async (filter = {}, options = {}) => {
       .skip(skip)
       .lean();
 
-    // Recalculate missing totals for old data
-    pos = pos.map(po => {
+    const poIds = pos.map((po) => po._id).filter(Boolean);
+    const linkedInvoices = poIds.length
+      ? await Invoice.find({
+          linkedPO: { $in: poIds },
+          isDeleted: { $ne: true },
+          approvalStatus: { $ne: "Rejected" },
+        })
+          .select(
+            "_id linkedPO invoiceNo invoiceDate dueDate invoiceAmount paidAmount tdsAmount remainingAmount status approvalStatus isFullyPaid"
+          )
+          .sort({ invoiceDate: -1 })
+          .lean()
+      : [];
+
+    const invoicesByPoId = new Map();
+    for (const inv of linkedInvoices) {
+      const invStatus = String(inv.status || "").toUpperCase();
+      if (["CANCELLED", "CANCELED", "VOID", "REVERSED"].includes(invStatus)) continue;
+      const key = String(inv.linkedPO || "");
+      if (!key) continue;
+      if (!invoicesByPoId.has(key)) invoicesByPoId.set(key, []);
+      invoicesByPoId.get(key).push(inv);
+    }
+
+    // Recalculate missing totals and attach invoice progress counts for every PO
+    pos = pos.map((po) => {
       po = recalculateItemTotals(po);
       po.client = po.vendor;
+      const poInvs = invoicesByPoId.get(String(po._id)) || [];
+      const paidInvoiceCount = poInvs.filter(isInvoiceFullyPaid).length;
+      const pendingInvoiceCount = poInvs.length - paidInvoiceCount;
+      po.linkedInvoices = poInvs;
+      po.invoiceCount = poInvs.length;
+      po.paidInvoiceCount = paidInvoiceCount;
+      po.pendingInvoiceCount = pendingInvoiceCount;
       return po;
     });
 
@@ -296,10 +328,49 @@ const isInvoiceActiveForPO = (invoice = {}) => {
   return !["CANCELLED", "CANCELED", "VOID", "REVERSED"].includes(status);
 };
 
-const isInvoiceFullyPaid = (invoice = {}) => {
+export const isInvoiceFullyPaid = (invoice = {}) => {
   const status = String(invoice.status || "").toUpperCase();
   if (["PAID", "RECONCILED"].includes(status) || invoice.isFullyPaid) return true;
-  return Number(invoice.remainingAmount || 0) <= 0.01 && Number(invoice.paidAmount || 0) > 0;
+  const settled = Number(invoice.paidAmount || 0) + Number(invoice.tdsAmount || 0);
+  return Number(invoice.remainingAmount || 0) <= 0.01 && settled > 0;
+};
+
+/**
+ * Derive PO invoiced/paid progress and lifecycle status from active linked invoices.
+ * A PO stays open until all active invoices are fully paid (never closes on invoicing alone).
+ */
+export const derivePurchaseOrderProgress = ({ totalAmount = 0, activeInvoices = [] } = {}) => {
+  const poTotal = Number(totalAmount || 0);
+  const totalInvoicedAmount = round2(
+    activeInvoices.reduce((sum, invoice) => sum + Number(invoice.invoiceAmount || 0), 0)
+  );
+  const totalPaidAmount = round2(
+    activeInvoices.reduce((sum, invoice) => sum + Number(invoice.paidAmount || 0), 0)
+  );
+  const isFullyInvoiced = poTotal > 0 && totalInvoicedAmount >= poTotal - 0.01;
+  const allInvoicesPaid =
+    activeInvoices.length > 0 && activeInvoices.every(isInvoiceFullyPaid);
+  const paidInvoiceCount = activeInvoices.filter(isInvoiceFullyPaid).length;
+  const pendingInvoiceCount = activeInvoices.length - paidInvoiceCount;
+
+  let status = "OPEN";
+  if (isFullyInvoiced && allInvoicesPaid) {
+    status = "CLOSED";
+  } else if (isFullyInvoiced) {
+    status = "FULLY_INVOICED";
+  } else if (totalInvoicedAmount > 0) {
+    status = "PARTIALLY_INVOICED";
+  }
+
+  return {
+    totalInvoicedAmount,
+    totalPaidAmount,
+    remainingInvoicableAmount: Math.max(0, round2(poTotal - totalInvoicedAmount)),
+    status,
+    invoiceCount: activeInvoices.length,
+    paidInvoiceCount,
+    pendingInvoiceCount,
+  };
 };
 
 export const syncPurchaseOrderFromInvoicesRepo = async (poId, userId = "system") => {
@@ -316,12 +387,15 @@ export const syncPurchaseOrderFromInvoicesRepo = async (poId, userId = "system")
     const activeInvoices = invoices.filter(isInvoiceActiveForPO);
 
     const invoiceIds = activeInvoices.map((invoice) => invoice._id);
-    const totalInvoicedAmount = round2(
-      activeInvoices.reduce((sum, invoice) => sum + Number(invoice.invoiceAmount || 0), 0)
-    );
-    const totalPaidAmount = round2(
-      activeInvoices.reduce((sum, invoice) => sum + Number(invoice.paidAmount || 0), 0)
-    );
+    const {
+      totalInvoicedAmount,
+      totalPaidAmount,
+      remainingInvoicableAmount,
+      status,
+    } = derivePurchaseOrderProgress({
+      totalAmount: po.totalAmount,
+      activeInvoices,
+    });
 
     const milestones = Array.isArray(po.milestones)
       ? po.milestones.map((milestone, index) => {
@@ -357,24 +431,10 @@ export const syncPurchaseOrderFromInvoicesRepo = async (poId, userId = "system")
         })
       : [];
 
-    let status = "OPEN";
-    const poTotal = Number(po.totalAmount || 0);
-    const isFullyInvoiced = poTotal > 0 && totalInvoicedAmount >= poTotal - 0.01;
-    const allInvoicesPaid =
-      activeInvoices.length > 0 && activeInvoices.every(isInvoiceFullyPaid);
-
-    if (isFullyInvoiced && allInvoicesPaid) {
-      status = "CLOSED";
-    } else if (isFullyInvoiced) {
-      status = "FULLY_INVOICED";
-    } else if (totalInvoicedAmount > 0) {
-      status = "PARTIALLY_INVOICED";
-    }
-
     po.invoiceIds = invoiceIds;
     po.totalInvoicedAmount = totalInvoicedAmount;
     po.totalPaidAmount = totalPaidAmount;
-    po.remainingInvoicableAmount = Math.max(0, round2(poTotal - totalInvoicedAmount));
+    po.remainingInvoicableAmount = remainingInvoicableAmount;
     po.status = status;
     po.milestones = milestones;
     po.updatedBy = userId;

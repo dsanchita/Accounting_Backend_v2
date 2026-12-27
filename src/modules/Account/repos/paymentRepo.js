@@ -18,7 +18,10 @@ export const createPaymentRepo = async (paymentData) => {
 export const getPaymentByIdRepo = async (id) => {
   try {
     const Payment = await getPaymentModel();
-    const payment = await Payment.findById(id).populate("journalId").lean();
+    const payment = await Payment.findById(id)
+      .populate("journalId")
+      .populate("reversalJournalId")
+      .lean();
 
     if (!payment) {
       throw new AppError("Payment not found", 404, "getPaymentByIdRepo");
@@ -71,7 +74,8 @@ export const getPaymentsByInvoiceRepo = async (invoiceId, companyId) => {
     const Payment = await getPaymentModel();
     const payments = await Payment.find({ invoiceId, companyId })
       .populate("journalId")
-      .sort({ paymentDate: -1 })
+      .populate("reversalJournalId")
+      .sort({ paymentDate: -1, postingDate: -1, createdAt: -1 })
       .lean();
 
     return payments;

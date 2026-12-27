@@ -35,7 +35,10 @@ export const prepareInvoiceData = (invoice) => {
 
   const poReference =
     invoice.poreferencevalue ||
-    (invoice.linkedPO && typeof invoice.linkedPO === "object" ? invoice.linkedPO.poreferencevalue : "") ||
+    (invoice.linkedPO && typeof invoice.linkedPO === "object"
+      ? invoice.linkedPO.poreferencevalue || invoice.linkedPO.poNumber
+      : "") ||
+    invoice.poNumber ||
     "";
 
   return {
@@ -69,16 +72,16 @@ export const exportInvoice = async (invoice, format = "pdf", outputDir = "./uplo
     mkdirSync(outputDir, { recursive: true });
 
     if (!invoice.poreferencevalue && invoice.linkedPO) {
-      if (typeof invoice.linkedPO === "object" && invoice.linkedPO.poreferencevalue) {
-        invoice.poreferencevalue = invoice.linkedPO.poreferencevalue;
+      if (typeof invoice.linkedPO === "object" && (invoice.linkedPO.poreferencevalue || invoice.linkedPO.poNumber)) {
+        invoice.poreferencevalue = invoice.linkedPO.poreferencevalue || invoice.linkedPO.poNumber;
       } else if (typeof invoice.linkedPO === "string" || invoice.linkedPO._id) {
         try {
           const { getPurchaseOrderModel } = await import("../repos/purchaseOrderRepo.js");
           const PurchaseOrder = await getPurchaseOrderModel();
           const poId = invoice.linkedPO._id || invoice.linkedPO;
-          const po = await PurchaseOrder.findById(poId).select("poreferencevalue").lean();
-          if (po?.poreferencevalue) {
-            invoice.poreferencevalue = po.poreferencevalue;
+          const po = await PurchaseOrder.findById(poId).select("poreferencevalue poNumber").lean();
+          if (po?.poreferencevalue || po?.poNumber) {
+            invoice.poreferencevalue = po.poreferencevalue || po.poNumber;
           }
         } catch (_) {}
       }

@@ -10,6 +10,7 @@ import {
   completeVendorController,
   getVendorByIdController,
   searchVendorsController,
+  getVendorFinancialSummaryController,
 } from "../controllers/vendorController.js";
 
 const router = express.Router();
@@ -59,6 +60,13 @@ router.post(
   upload.array("complianceDocs", 10),
   accessControlMiddleware({ entityKey: "VENDOR", action: "CREATE" }),
   addVendorController
+);
+
+// GET /api/masterData/vendor/financial-summary/:companyId - Financial totals per vendor
+router.get(
+  "/financial-summary/:companyId",
+  accessControlMiddleware({ entityKey: "VENDOR", action: "VIEW" }),
+  getVendorFinancialSummaryController
 );
 
 // GET /api/vendor - Get all vendors (global master data)

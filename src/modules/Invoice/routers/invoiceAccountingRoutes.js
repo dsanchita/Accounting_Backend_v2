@@ -1,6 +1,7 @@
 import express from "express";
 import { protect } from "../../../middlewares/authMiddleware.js";
 import { accessControlMiddleware } from "../../../middlewares/accessBasedMiddleware.js";
+import upload from "../../../middlewares/multerMiddleware.js";
 import {
   validateInvoiceAccounts,
   createClientLedgerFromInvoice,
@@ -9,6 +10,7 @@ import {
   getInvoiceAccountingStatus,
   recordInvoicePayment,
   reverseInvoicePayment,
+  downloadPaymentProof,
   getInvoiceTdsReport,
 } from "../controllers/invoiceAccountingController.js";
 
@@ -49,12 +51,18 @@ router.get(
 router.post(
   "/:companyId/record-payment",
   accessControlMiddleware({ entityKey: "PAYMENT", action: "CREATE" }),
+  upload.array("proofFiles", 5),
   recordInvoicePayment
 );
 router.post(
   "/:companyId/reverse-payment",
   accessControlMiddleware({ entityKey: "PAYMENT", action: "EDIT" }),
   reverseInvoicePayment
+);
+router.get(
+  "/:companyId/payments/:paymentId/proof/:filename",
+  accessControlMiddleware({ entityKey: "INVOICE", action: "VIEW" }),
+  downloadPaymentProof
 );
 router.get(
   "/:companyId/tds-report",

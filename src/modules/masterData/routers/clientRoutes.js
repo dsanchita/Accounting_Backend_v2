@@ -10,6 +10,7 @@ import {
   updateClientController,
   deleteClientController,
   getClientsPaginatedController,
+  getClientFinancialSummaryController,
 } from "../controllers/clientController.js";
 
 const router = express.Router();
@@ -50,6 +51,13 @@ router.get(
   "/",
   accessControlMiddleware({ entityKey: "CLIENTS", action: "VIEW" }),
   getClientsController
+);
+
+// GET /api/masterData/client/financial-summary/:companyId - Financial totals per client
+router.get(
+  "/financial-summary/:companyId",
+  accessControlMiddleware({ entityKey: "CLIENTS", action: "VIEW" }),
+  getClientFinancialSummaryController
 );
 
 // GET /api/client/:id - Get client by ID

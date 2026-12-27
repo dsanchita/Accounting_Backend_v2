@@ -11,6 +11,7 @@ import ApiResponse from "../../../utils/ApiResponse.js";
 import AppError from "../../../utils/AppError.js";
 import { createAuditLog } from "../../../utils/createAuditLog.js";
 import { normalizeEntityPayload } from "../utils/entityMasterData.js";
+import { getClientFinancialSummaries } from "../services/partyFinancialSummaryService.js";
 
 // Generate clientCode
 const generateClientCode = () => {
@@ -264,6 +265,25 @@ export const getClientsPaginatedController = async (req, res, next) => {
         currentPage: result.currentPage,
         limit,
       },
+    }).send(res);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getClientFinancialSummaryController = async (req, res, next) => {
+  try {
+    const { companyId } = req.params;
+    const { clientId } = req.query;
+    if (!companyId) {
+      throw new AppError("companyId is required", 400, "getClientFinancialSummaryController");
+    }
+
+    const result = await getClientFinancialSummaries(companyId, clientId || null);
+
+    return new ApiResponse({
+      message: "Client financial summary fetched successfully",
+      data: result,
     }).send(res);
   } catch (error) {
     next(error);

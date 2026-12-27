@@ -68,6 +68,7 @@ const paymentSchema = new mongoose.Schema(
         "BANK_TRANSFER",
         "CHEQUE",
         "CASH",
+        "UPI",
         "CREDIT_CARD",
         "DIGITAL_WALLET",
         "OTHER",
@@ -78,6 +79,25 @@ const paymentSchema = new mongoose.Schema(
       type: Date,
       required: [true, "Payment date is required"],
       indexed: true,
+    },
+    postingDate: {
+      type: Date,
+      default: Date.now,
+    },
+    proofDocuments: {
+      type: [
+        new mongoose.Schema(
+          {
+            filename: { type: String, required: true },
+            originalName: { type: String, default: "" },
+            mimetype: { type: String, default: "" },
+            size: { type: Number, default: 0 },
+            uploadedAt: { type: Date, default: Date.now },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
     },
     reference: String,
     notes: String,

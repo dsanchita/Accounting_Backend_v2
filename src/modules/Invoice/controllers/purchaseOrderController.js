@@ -521,9 +521,24 @@ export const getPurchaseOrderById = async (req, res, next) => {
 
     const po = await getPurchaseOrderByIdRepo(id);
 
-    // Fetch linked invoices and attach to PO
+    // Fetch linked invoices and attach summary counts to PO
     const linkedInvoices = await getInvoicesByPORepo(id);
+    const activeLinked = linkedInvoices.filter(
+      (inv) =>
+        inv.approvalStatus !== "Rejected" &&
+        !["CANCELLED", "CANCELED", "VOID", "REVERSED"].includes(String(inv.status || "").toUpperCase())
+    );
+    const paidInvoiceCount = activeLinked.filter(
+      (inv) =>
+        ["PAID", "RECONCILED"].includes(String(inv.status || "").toUpperCase()) ||
+        inv.isFullyPaid ||
+        (Number(inv.remainingAmount || 0) <= 0.01 &&
+          Number(inv.paidAmount || 0) + Number(inv.tdsAmount || 0) > 0)
+    ).length;
     po.linkedInvoices = linkedInvoices;
+    po.invoiceCount = activeLinked.length;
+    po.paidInvoiceCount = paidInvoiceCount;
+    po.pendingInvoiceCount = activeLinked.length - paidInvoiceCount;
 
     new ApiResponse({
       statusCode: 200,

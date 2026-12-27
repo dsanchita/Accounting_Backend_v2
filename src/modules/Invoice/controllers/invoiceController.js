@@ -485,7 +485,7 @@ export const createInvoice = async (req, res, next) => {
       invoiceNo: invoiceNumber,
       linkedPO: linkedPO ? toMongoId(linkedPO) : null,
       poNumber: req.body.poNumber || linkedPOData?.poNumber || req.body.linkedPORef || req.body.poreferencevalue || "",
-      poreferencevalue: req.body.poreferencevalue || linkedPOData?.poreferencevalue || "",
+      poreferencevalue: req.body.poreferencevalue || linkedPOData?.poreferencevalue || linkedPOData?.poNumber || "",
       invoiceDate: new Date(invoiceDate),
       dueDate: new Date(dueDate),
       billTo,
@@ -567,6 +567,8 @@ export const getAllInvoices = async (req, res, next) => {
       companyId,
       status,
       approvalStatus,
+      linkedPO,
+      poNumber,
       startDate,
       endDate,
       invoiceDateFrom,
@@ -590,6 +592,14 @@ export const getAllInvoices = async (req, res, next) => {
 
     const filter = { companyId };
     if (status) filter.status = status;
+    if (linkedPO) {
+      filter.linkedPO = toMongoId(linkedPO);
+    } else if (poNumber) {
+      filter.$or = [
+        { poNumber: { $regex: poNumber, $options: "i" } },
+        { poreferencevalue: { $regex: poNumber, $options: "i" } },
+      ];
+    }
     if (approvalStatus) {
       if (approvalStatus.includes(",")) {
         filter.approvalStatus = { $in: approvalStatus.split(",").map((s) => s.trim()) };
@@ -693,6 +703,14 @@ export const updateInvoice = async (req, res, next) => {
     let normalizedUpdateData = { ...updateData };
     if (normalizedUpdateData.linkedPO !== undefined) {
       normalizedUpdateData.linkedPO = normalizedUpdateData.linkedPO ? toMongoId(normalizedUpdateData.linkedPO) : null;
+      if (normalizedUpdateData.linkedPO) {
+        const nextPO = await getPurchaseOrderByIdRepo(normalizedUpdateData.linkedPO);
+        if (nextPO) {
+          normalizedUpdateData.poNumber = normalizedUpdateData.poNumber || nextPO.poNumber || "";
+          normalizedUpdateData.poreferencevalue =
+            normalizedUpdateData.poreferencevalue || nextPO.poreferencevalue || nextPO.poNumber || "";
+        }
+      }
     }
     if (Array.isArray(normalizedUpdateData.items) || Array.isArray(normalizedUpdateData.taxSummary)) {
       if (Array.isArray(normalizedUpdateData.items)) {
@@ -1331,7 +1349,7 @@ export const createInvoiceWithJournal = async (req, res, next) => {
       invoiceNo: invoiceNumber,
       linkedPO: linkedPO ? toMongoId(linkedPO) : null,
       poNumber: req.body.poNumber || linkedPOData?.poNumber || req.body.linkedPORef || req.body.poreferencevalue || "",
-      poreferencevalue: req.body.poreferencevalue || linkedPOData?.poreferencevalue || "",
+      poreferencevalue: req.body.poreferencevalue || linkedPOData?.poreferencevalue || linkedPOData?.poNumber || "",
       invoiceDate: new Date(invoiceDate),
       dueDate: new Date(dueDate),
       billTo,
