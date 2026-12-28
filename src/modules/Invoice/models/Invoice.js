@@ -219,7 +219,7 @@ const invoiceSchema = new mongoose.Schema(
     // Status
     status: {
       type: String,
-      enum: ["PENDING_APPROVAL", "POSTED", "PARTIALLY_PAID", "PAID", "RECONCILED"],
+      enum: ["PENDING_APPROVAL", "POSTED", "PARTIALLY_PAID", "PAID", "RECONCILED", "REVERSED"],
       default: "PENDING_APPROVAL",
     },
 
@@ -250,6 +250,25 @@ const invoiceSchema = new mongoose.Schema(
     paymentIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Payment" }],
     isFullyPaid: { type: Boolean, default: false },
     isFullyReconciled: { type: Boolean, default: false },
+    isReversed: { type: Boolean, default: false },
+    reversalJournalId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Journal",
+      default: null,
+    },
+    reversalRequest: {
+      status: {
+        type: String,
+        enum: ["None", "Pending", "Approved", "Rejected"],
+        default: "None",
+      },
+      reason: { type: String, default: "" },
+      requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      requestedAt: { type: Date, default: null },
+      reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+      reviewedAt: { type: Date, default: null },
+      reviewComments: { type: String, default: "" },
+    },
 
     // PO Consumption
     poConsumption: {
@@ -294,7 +313,7 @@ const invoiceSchema = new mongoose.Schema(
     updateHistory: { type: [updateHistorySchema], default: [] },
     actionType: {
       type: String,
-      enum: ["create", "update", "delete"],
+      enum: ["create", "update", "delete", "reverse"],
       default: "create",
     },
 

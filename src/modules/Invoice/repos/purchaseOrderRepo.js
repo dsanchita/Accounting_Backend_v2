@@ -170,13 +170,15 @@ export const getPurchaseOrdersRepo = async (filter = {}, options = {}) => {
     pos = pos.map((po) => {
       po = recalculateItemTotals(po);
       po.client = po.vendor;
-      const poInvs = invoicesByPoId.get(String(po._id)) || [];
+      const poInvs = (invoicesByPoId.get(String(po._id)) || []).filter(isInvoiceActiveForPO);
       const paidInvoiceCount = poInvs.filter(isInvoiceFullyPaid).length;
       const pendingInvoiceCount = poInvs.length - paidInvoiceCount;
       po.linkedInvoices = poInvs;
       po.invoiceCount = poInvs.length;
       po.paidInvoiceCount = paidInvoiceCount;
       po.pendingInvoiceCount = pendingInvoiceCount;
+      po.hasActiveInvoices = poInvs.length > 0;
+      po.isEditLocked = poInvs.length > 0;
       return po;
     });
 
@@ -323,10 +325,15 @@ const getInvoiceMilestoneAmount = (milestone = {}) => {
   );
 };
 
-const isInvoiceActiveForPO = (invoice = {}) => {
+export const isInvoiceActiveForPO = (invoice = {}) => {
+  if (!invoice || invoice.isDeleted || invoice.isReversed) return false;
+  if (String(invoice.approvalStatus || "").toLowerCase() === "rejected") return false;
   const status = String(invoice.status || "").toUpperCase();
   return !["CANCELLED", "CANCELED", "VOID", "REVERSED"].includes(status);
 };
+
+export const hasBlockingInvoicesForPoEdit = (invoices = []) =>
+  Array.isArray(invoices) && invoices.some(isInvoiceActiveForPO);
 
 export const isInvoiceFullyPaid = (invoice = {}) => {
   const status = String(invoice.status || "").toUpperCase();

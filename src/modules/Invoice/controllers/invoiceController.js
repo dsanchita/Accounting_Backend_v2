@@ -42,7 +42,10 @@ import {
   normalizeLineItemTax,
   round2,
 } from "../utils/taxNormalization.js";
-import { postSalesJournalForInvoice } from "./invoiceAccountingController.js";
+import {
+  postSalesJournalForInvoice,
+  reverseSalesJournalForInvoice,
+} from "./invoiceAccountingController.js";
 
 const toMongoId = (value) => value?._id || value || null;
 
@@ -935,6 +938,101 @@ export const getPendingApprovals = async (req, res, next) => {
   }
 };
 
+export const requestInvoiceReversal = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const reason = String(req.body?.reason || req.body?.reversalReason || "").trim();
+
+    if (!id) {
+      throw new AppError("Invoice ID is required", 400, "requestInvoiceReversal");
+    }
+    if (!reason) {
+      throw new AppError("Reversal reason is required", 400, "requestInvoiceReversal");
+    }
+
+    const invoice = await getInvoiceByIdRepo(id);
+    if (!invoice) {
+      throw new AppError("Invoice not found", 404, "requestInvoiceReversal");
+    }
+    if (invoice.isReversed || String(invoice.status || "").toUpperCase() === "REVERSED") {
+      throw new AppError("Invoice is already reversed", 400, "requestInvoiceReversal");
+    }
+    if (invoice.reversalRequest?.status === "Pending") {
+      throw new AppError("An invoice reversal request is already pending approval", 400, "requestInvoiceReversal");
+    }
+
+    const payments = Array.isArray(invoice.paymentIds) ? invoice.paymentIds : [];
+    const hasActivePayments = payments.some((p) => p && !p.isReversed) || Number(invoice.paidAmount || 0) > 0.01;
+    if (hasActivePayments) {
+      throw new AppError(
+        `Cannot reverse invoice ${invoice.invoiceNo} while unreversed payments exist. Reverse all recorded payments first.`,
+        400,
+        "requestInvoiceReversal"
+      );
+    }
+
+    const updateData = {
+      actionType: "reverse",
+      reversalRequest: {
+        status: "Pending",
+        reason,
+        requestedBy: req.user?.id || null,
+        requestedAt: new Date(),
+        reviewedBy: null,
+        reviewedAt: null,
+        reviewComments: "",
+      },
+      approvalHistory: [
+        ...(invoice.approvalHistory || []),
+        {
+          status: "Pending",
+          action: "REVERSAL_REQUESTED",
+          reason,
+          comments: reason,
+          performedBy: req.user?.id,
+          performedAt: new Date(),
+        },
+      ],
+      updatedBy: req.user?.id,
+    };
+
+    const updatedInvoice = await updateInvoiceRepo(id, updateData);
+
+    await createAuditLog({
+      companyId: invoice.companyId,
+      entityType: "Invoice",
+      entityId: id,
+      action: "REVERSAL_REQUESTED",
+      userId: req.user?.id,
+      userEmail: req.user?.email,
+      userRole: req.user?.role,
+      changes: { reversalRequest: updateData.reversalRequest },
+      module: "INVOICE",
+      description: `Invoice reversal requested: ${invoice.invoiceNo} (${reason})`,
+    });
+
+    await notifyCompanyAdmins({
+      companyId: invoice.companyId,
+      title: "Invoice Reversal Approval Required",
+      message: `${req.user?.name || "A user"} requested reversal of invoice ${invoice.invoiceNo}. Reason: ${reason}`,
+      type: "APPROVAL",
+      relatedEntity: {
+        entityType: "INVOICE",
+        entityId: String(invoice._id),
+      },
+      senderName: req.user?.name || "System",
+    });
+
+    new ApiResponse({
+      statusCode: 200,
+      data: updatedInvoice,
+      message: "Invoice reversal request submitted for approval",
+    }).send(res);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const approveInvoice = async (req, res, next) => {
   try {
     const { id } = req.params;
@@ -945,6 +1043,100 @@ export const approveInvoice = async (req, res, next) => {
     }
 
     const invoice = await getInvoiceByIdRepo(id);
+    const isReversalApproval =
+      invoice.reversalRequest?.status === "Pending" || invoice.actionType === "reverse";
+
+    if (isReversalApproval) {
+      const payments = Array.isArray(invoice.paymentIds) ? invoice.paymentIds : [];
+      const hasActivePayments = payments.some((p) => p && !p.isReversed) || Number(invoice.paidAmount || 0) > 0.01;
+      if (hasActivePayments) {
+        throw new AppError(
+          `Cannot approve reversal for ${invoice.invoiceNo} while unreversed payments exist.`,
+          400,
+          "approveInvoice"
+        );
+      }
+
+      const reversalJournal = await reverseSalesJournalForInvoice(
+        id,
+        req.user?.id,
+        invoice.reversalRequest?.reason || approvalComments || ""
+      );
+
+      const updateData = {
+        approvalStatus: "Approved",
+        status: "REVERSED",
+        isReversed: true,
+        isFullyPaid: false,
+        remainingAmount: 0,
+        netPayable: 0,
+        reversalJournalId: toMongoId(reversalJournal) || invoice.reversalJournalId || null,
+        actionType: "reverse",
+        reversalRequest: {
+          ...(invoice.reversalRequest || {}),
+          status: "Approved",
+          reviewedBy: req.user?.id || null,
+          reviewedAt: new Date(),
+          reviewComments: approvalComments || "",
+        },
+        approvalComments: approvalComments || invoice.approvalComments,
+        approvalHistory: [
+          ...(invoice.approvalHistory || []),
+          {
+            status: "Approved",
+            action: "APPROVE_REVERSAL",
+            comments: approvalComments || invoice.reversalRequest?.reason || "",
+            performedBy: req.user?.id,
+            performedAt: new Date(),
+          },
+        ],
+        updatedBy: req.user?.id,
+      };
+
+      const reversedInvoice = await updateInvoiceRepo(id, updateData);
+
+      const linkedPoId = toMongoId(invoice.linkedPO);
+      if (linkedPoId) {
+        await syncPurchaseOrderFromInvoicesRepo(linkedPoId, req.user?.id || "system");
+      }
+
+      await createAuditLog({
+        companyId: invoice.companyId,
+        entityType: "Invoice",
+        entityId: id,
+        action: "APPROVE_REVERSAL",
+        userId: req.user?.id,
+        userEmail: req.user?.email,
+        userRole: req.user?.role,
+        changes: updateData,
+        module: "INVOICE",
+        description: `Invoice reversal approved: ${invoice.invoiceNo}`,
+      });
+
+      const userName = req.user?.name || "System User";
+      const notifyTarget = invoice.reversalRequest?.requestedBy || invoice.createdBy;
+      if (notifyTarget) {
+        emitNotification({
+          companyId: invoice.companyId || req.companyId || req.user?.company?._id || req.user?.companyId,
+          recipientId: notifyTarget.toString(),
+          title: "Invoice Reversal Approved",
+          message: `Reversal of invoice ${invoice.invoiceNo} has been approved by ${userName}.`,
+          type: "APPROVED",
+          relatedEntity: {
+            entityType: "INVOICE",
+            entityId: invoice._id.toString(),
+          },
+          senderName: userName,
+        });
+      }
+
+      return new ApiResponse({
+        statusCode: 200,
+        data: reversedInvoice,
+        message: "Invoice reversal approved successfully",
+      }).send(res);
+    }
+
     const accountingResult = await postSalesJournalForInvoice(
       id,
       req.user?.id,
@@ -1044,6 +1236,82 @@ export const rejectInvoice = async (req, res, next) => {
     }
 
     const invoice = await getInvoiceByIdRepo(id);
+    const isReversalRejection =
+      invoice.reversalRequest?.status === "Pending" || invoice.actionType === "reverse";
+
+    if (isReversalRejection) {
+      const updateData = {
+        actionType: "create",
+        reversalRequest: {
+          ...(invoice.reversalRequest || {}),
+          status: "Rejected",
+          reviewedBy: req.user?.id || null,
+          reviewedAt: new Date(),
+          reviewComments: reason,
+        },
+        approvalHistory: [
+          ...(invoice.approvalHistory || []),
+          {
+            status: "Rejected",
+            action: "REJECT_REVERSAL",
+            reason,
+            comments: reason,
+            performedBy: req.user?.id,
+            performedAt: new Date(),
+          },
+        ],
+        rejectionHistory: [
+          ...(invoice.rejectionHistory || []),
+          {
+            status: "Rejected",
+            action: "REJECT_REVERSAL",
+            reason,
+            comments: reason,
+            performedBy: req.user?.id,
+            performedAt: new Date(),
+          },
+        ],
+        updatedBy: req.user?.id,
+      };
+
+      const updatedInvoice = await updateInvoiceRepo(id, updateData);
+
+      await createAuditLog({
+        companyId: invoice.companyId,
+        entityType: "Invoice",
+        entityId: id,
+        action: "REJECT_REVERSAL",
+        userId: req.user?.id,
+        userEmail: req.user?.email,
+        userRole: req.user?.role,
+        changes: updateData,
+        module: "INVOICE",
+        description: `Invoice reversal rejected: ${invoice.invoiceNo} (${reason})`,
+      });
+
+      const userName = req.user?.name || "System User";
+      const notifyTarget = invoice.reversalRequest?.requestedBy || invoice.createdBy;
+      if (notifyTarget) {
+        emitNotification({
+          companyId: invoice.companyId || req.companyId || req.user?.company?._id || req.user?.companyId,
+          recipientId: notifyTarget.toString(),
+          title: "Invoice Reversal Rejected",
+          message: `Reversal request for invoice ${invoice.invoiceNo} was rejected by ${userName}. Reason: ${reason}`,
+          type: "REJECTED",
+          relatedEntity: {
+            entityType: "INVOICE",
+            entityId: invoice._id.toString(),
+          },
+          senderName: userName,
+        });
+      }
+
+      return new ApiResponse({
+        statusCode: 200,
+        data: updatedInvoice,
+        message: "Invoice reversal request rejected",
+      }).send(res);
+    }
 
     const updateData = {
       approvalStatus: "Rejected",
@@ -1080,6 +1348,11 @@ export const rejectInvoice = async (req, res, next) => {
     };
 
     const rejectedInvoice = await updateInvoiceRepo(id, updateData);
+
+    const linkedPoId = toMongoId(invoice.linkedPO);
+    if (linkedPoId) {
+      await syncPurchaseOrderFromInvoicesRepo(linkedPoId, req.user?.id || "system");
+    }
 
     await createAuditLog({
       companyId: invoice.companyId,

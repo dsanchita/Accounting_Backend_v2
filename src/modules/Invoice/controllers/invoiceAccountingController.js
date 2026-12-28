@@ -543,6 +543,77 @@ const createJournalWithLines = async ({
   return getJournalByIdRepo(journal._id);
 };
 
+/**
+ * Create a counter reversal journal for an invoice's posted sales journal.
+ */
+export const reverseSalesJournalForInvoice = async (invoiceId, userId = "system", reason = "") => {
+  const invoice = await getInvoiceByIdRepo(invoiceId);
+  if (!invoice) {
+    throw new AppError("Invoice not found", 404, "reverseSalesJournalForInvoice");
+  }
+
+  const salesJournalId = invoice.salesJournalId?._id || invoice.salesJournalId;
+  if (!salesJournalId) {
+    return null;
+  }
+
+  if (invoice.reversalJournalId) {
+    return invoice.reversalJournalId;
+  }
+
+  const { getJournalLineModel } = await import("../../Account/models/JournalLine.js");
+  const JournalLine = await getJournalLineModel();
+  const originalJournal = await getJournalByIdRepo(salesJournalId);
+  if (!originalJournal) {
+    throw new AppError("Original sales journal not found", 404, "reverseSalesJournalForInvoice");
+  }
+
+  const originalLines = await JournalLine.find({ journalId: salesJournalId }).lean();
+  if (!originalLines || originalLines.length === 0) {
+    throw new AppError("No journal lines found for sales journal", 404, "reverseSalesJournalForInvoice");
+  }
+
+  const reversalLines = originalLines.map((line) => ({
+    accountId: line.accountId,
+    accountCode: line.accountCode,
+    accountName: line.accountName,
+    debitAmount: Number(line.creditAmount || 0),
+    creditAmount: Number(line.debitAmount || 0),
+    description: `Invoice Reversal: ${line.description || invoice.invoiceNo}`,
+    linkedToClientId: line.linkedToClientId || null,
+    linkedToVendorId: line.linkedToVendorId || null,
+  }));
+
+  const totalDebit = reversalLines.reduce((sum, l) => sum + Number(l.debitAmount || 0), 0);
+  const totalCredit = reversalLines.reduce((sum, l) => sum + Number(l.creditAmount || 0), 0);
+
+  const reversalJournal = await createJournalWithLines({
+    journalData: {
+      number: `REV-${originalJournal.number}`,
+      voucherType: "JOURNAL",
+      date: new Date(),
+      referenceNumber: invoice.poNumber || invoice.linkedPO?.poNumber || invoice.invoiceNo,
+      externalDocNo: invoice.invoiceNo,
+      narration: `Sales journal reversal for invoice ${invoice.invoiceNo}${reason ? `: ${reason}` : ""}`,
+      companyId: normalizeCompanyId(invoice.companyId),
+      sourceType: "REVERSAL",
+      sourceId: String(invoice._id),
+      partyName: invoice?.billTo?.name || "",
+      totalDebit,
+      totalCredit,
+      status: "Approved",
+      approvalStatus: "Approved",
+      approvedBy: userId,
+      approvalDate: new Date(),
+      createdBy: userId,
+      updatedBy: userId,
+    },
+    lines: reversalLines,
+  });
+
+  return reversalJournal;
+};
+
 export const postSalesJournalForInvoice = async (
   invoiceId,
   userId,
@@ -550,6 +621,10 @@ export const postSalesJournalForInvoice = async (
   options = {}
 ) => {
   const invoice = await getInvoiceByIdRepo(invoiceId);
+
+  if (invoice.isReversed || String(invoice.status || "").toUpperCase() === "REVERSED") {
+    throw new AppError("Cannot post sales journal for a reversed invoice", 400, "postSalesJournalForInvoice");
+  }
 
   if (!options.allowPendingApproval && invoice.approvalStatus !== "Approved") {
     throw new AppError("Invoice must be approved before posting sales journal", 400, "postSalesJournalForInvoice");
@@ -706,6 +781,14 @@ export const recordPaymentForInvoice = async ({
 
   if (!invoice.salesJournalId) {
     throw new AppError("Post the sales journal before recording payments", 400, "recordPaymentForInvoice");
+  }
+
+  if (invoice.isReversed || String(invoice.status || "").toUpperCase() === "REVERSED") {
+    throw new AppError("Cannot record payment for a reversed invoice", 400, "recordPaymentForInvoice");
+  }
+
+  if (invoice.reversalRequest?.status === "Pending") {
+    throw new AppError("Cannot record payment while an invoice reversal request is pending approval", 400, "recordPaymentForInvoice");
   }
 
   const normalizedAmountPaid = Number(amountPaid || 0);

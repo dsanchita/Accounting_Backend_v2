@@ -2,8 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isInvoiceFullyPaid,
+  isInvoiceActiveForPO,
+  hasBlockingInvoicesForPoEdit,
   derivePurchaseOrderProgress,
 } from "../src/modules/Invoice/repos/purchaseOrderRepo.js";
+import { formatPurchaseOrderNumber } from "../src/modules/Invoice/controllers/purchaseOrderController.js";
 import { computeInvoiceReversalBalances } from "../src/modules/Invoice/controllers/invoiceAccountingController.js";
 
 test("isInvoiceFullyPaid handles paid + TDS settlement and status flags", () => {
@@ -127,4 +130,23 @@ test("computeInvoiceReversalBalances restores remaining amount, TDS, netPayable,
   assert.equal(afterFullReversal.newRemaining, 50000);
   assert.equal(afterFullReversal.newStatus, "POSTED");
   assert.equal(afterFullReversal.isFullyPaid, false);
+});
+
+test("formatPurchaseOrderNumber generates <CLIENT><7-digit numeric> format like TCS1234567", () => {
+  assert.equal(formatPurchaseOrderNumber("TCS", 1234567), "TCS1234567");
+  assert.equal(formatPurchaseOrderNumber("TCS", 1000001), "TCS1000001");
+  assert.equal(formatPurchaseOrderNumber("Nexucon Pvt Ltd", 42), "NEXU0000042");
+});
+
+test("hasBlockingInvoicesForPoEdit locks PO editing until linked invoices are reversed/approved", () => {
+  const activeInvoice = { invoiceNo: "INV-1", status: "POSTED", approvalStatus: "Approved", isReversed: false };
+  const reversedInvoice = { invoiceNo: "INV-1", status: "REVERSED", approvalStatus: "Approved", isReversed: true };
+  const rejectedInvoice = { invoiceNo: "INV-2", status: "PENDING_APPROVAL", approvalStatus: "Rejected", isReversed: false };
+
+  assert.equal(isInvoiceActiveForPO(activeInvoice), true);
+  assert.equal(hasBlockingInvoicesForPoEdit([activeInvoice]), true);
+
+  assert.equal(isInvoiceActiveForPO(reversedInvoice), false);
+  assert.equal(isInvoiceActiveForPO(rejectedInvoice), false);
+  assert.equal(hasBlockingInvoicesForPoEdit([reversedInvoice, rejectedInvoice]), false);
 });

@@ -14,6 +14,7 @@ import {
   getPendingApprovals,
   approveInvoice,
   rejectInvoice,
+  requestInvoiceReversal,
   recordPayment,
   postSalesJournal,
   exportInvoiceById,
@@ -66,6 +67,9 @@ router.put("/:id", checkPermission("INVOICE", "EDIT"), updateInvoice);
 
 // Delete invoice
 router.delete("/:id", checkPermission("INVOICE", "DELETE"), deleteInvoice);
+
+// Request invoice reversal (goes to approval)
+router.post("/:id/request-reversal", checkPermission("INVOICE", "EDIT"), requestInvoiceReversal);
 
 // Approve invoice
 router.post("/:id/approve", checkPermission("INVOICE", "EDIT"), approveInvoice);

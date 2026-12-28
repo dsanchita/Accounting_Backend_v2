@@ -27,6 +27,8 @@ import {
   deletePurchaseOrderRepo,
   getPOsByStatusRepo,
   getPOsWithInvoiceProgressRepo,
+  isInvoiceActiveForPO,
+  hasBlockingInvoicesForPoEdit,
 } from "../repos/purchaseOrderRepo.js";
 import { getInvoicesByPORepo } from "../repos/invoiceRepo.js";
 import { findCompanyByIdRepo } from "../../company/repos/companyRepo.js";
@@ -47,54 +49,57 @@ const extractClientCode = (vendorName = "") => {
   return cleaned.substring(0, 4) || "CLIE";
 };
 
+export const formatPurchaseOrderNumber = (vendorName = "", sequenceNum = 1000001) => {
+  const clientCode = extractClientCode(vendorName);
+  const numericSeq = String(sequenceNum).replace(/\D/g, "").padStart(7, "0").slice(-7);
+  return `${clientCode}${numericSeq}`;
+};
+
 /**
- * Generate unique PO number with format: PO-YYYYMMDD-CLIENT-XXXXX
+ * Generate unique PO number with format: <CLIENT><7-digit numeric> (e.g., TCS1000001)
  * @param {string} companyId - Company ID
  * @param {string} vendorName - Vendor/Client name
- * @param {Date} poDate - Purchase order date
- * @returns {string} - Generated PO number
+ * @returns {Promise<string>} - Generated PO number
  */
-const generatePONumber = async (companyId, vendorName = "", poDate = new Date()) => {
+export const generatePONumber = async (companyId, vendorName = "") => {
   try {
-    // Format date as YYYYMMDD
-    const date = new Date(poDate);
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-    const dateStr = `${year}${month}${day}`;
-
-    // Extract client code (first 3-4 letters)
     const clientCode = extractClientCode(vendorName);
-
-    // Get TOTAL count of all POs for this vendor across ALL time to generate unique number
     const PurchaseOrder = await getPurchaseOrderModel();
 
-    const countForVendor = await PurchaseOrder.countDocuments({
-      companyId: companyId,
-      "vendor.name": vendorName,
-    });
+    const existingPrefixPOs = await PurchaseOrder.find({
+      companyId,
+      poNumber: { $regex: `^${clientCode}\\d{7}$` },
+    })
+      .select("poNumber")
+      .lean();
 
-    // Sequential number: counter starts from 10002
-    const baseCounter = 10002 + countForVendor;
-    let sequenceNumber = String(baseCounter);
-    let poNumber = `PO-${dateStr}-${clientCode}-${sequenceNumber}`;
+    let maxSeq = 1000000;
+    for (const row of existingPrefixPOs) {
+      const suffix = String(row?.poNumber || "").slice(clientCode.length);
+      const parsed = Number.parseInt(suffix, 10);
+      if (Number.isFinite(parsed) && parsed > maxSeq) {
+        maxSeq = parsed;
+      }
+    }
 
-    // Ensure uniqueness in case of race condition or existing PO
-    let exists = await PurchaseOrder.findOne({ poNumber, companyId });
+    let nextSeq = maxSeq + 1;
+    let poNumber = formatPurchaseOrderNumber(clientCode, nextSeq);
+
+    // Ensure uniqueness across company even under concurrent creates
+    let exists = await PurchaseOrder.findOne({ poNumber, companyId }).select("_id").lean();
     let attempts = 0;
     while (exists && attempts < 100) {
       attempts++;
-      sequenceNumber = String(baseCounter + attempts);
-      poNumber = `PO-${dateStr}-${clientCode}-${sequenceNumber}`;
-      exists = await PurchaseOrder.findOne({ poNumber, companyId });
+      nextSeq++;
+      poNumber = formatPurchaseOrderNumber(clientCode, nextSeq);
+      exists = await PurchaseOrder.findOne({ poNumber, companyId }).select("_id").lean();
     }
 
     return poNumber;
   } catch (error) {
     console.error("Error generating PO number:", error);
-    // Fallback to timestamp-based format
-    const timestamp = Date.now();
-    return `PO-${companyId.toString().slice(-4)}-${timestamp}`;
+    const fallbackDigits = String(Date.now()).slice(-7).padStart(7, "0");
+    return formatPurchaseOrderNumber(vendorName, fallbackDigits);
   }
 };
 
@@ -523,11 +528,7 @@ export const getPurchaseOrderById = async (req, res, next) => {
 
     // Fetch linked invoices and attach summary counts to PO
     const linkedInvoices = await getInvoicesByPORepo(id);
-    const activeLinked = linkedInvoices.filter(
-      (inv) =>
-        inv.approvalStatus !== "Rejected" &&
-        !["CANCELLED", "CANCELED", "VOID", "REVERSED"].includes(String(inv.status || "").toUpperCase())
-    );
+    const activeLinked = linkedInvoices.filter(isInvoiceActiveForPO);
     const paidInvoiceCount = activeLinked.filter(
       (inv) =>
         ["PAID", "RECONCILED"].includes(String(inv.status || "").toUpperCase()) ||
@@ -539,6 +540,8 @@ export const getPurchaseOrderById = async (req, res, next) => {
     po.invoiceCount = activeLinked.length;
     po.paidInvoiceCount = paidInvoiceCount;
     po.pendingInvoiceCount = activeLinked.length - paidInvoiceCount;
+    po.hasActiveInvoices = hasBlockingInvoicesForPoEdit(linkedInvoices);
+    po.isEditLocked = po.hasActiveInvoices;
 
     new ApiResponse({
       statusCode: 200,
@@ -560,6 +563,16 @@ export const updatePurchaseOrder = async (req, res, next) => {
     }
 
     const oldPO = await getPurchaseOrderByIdRepo(id);
+    const linkedInvoices = await getInvoicesByPORepo(id);
+    const blockingInvoices = linkedInvoices.filter(isInvoiceActiveForPO);
+    if (blockingInvoices.length > 0) {
+      throw new AppError(
+        `Cannot edit Purchase Order ${oldPO.poNumber} while active invoice(s) exist (${blockingInvoices.map((inv) => inv.invoiceNo).join(", ")}). Request invoice reversal and approve it first.`,
+        400,
+        "updatePurchaseOrder"
+      );
+    }
+
     const company = oldPO?.companyId ? await findCompanyByIdRepo(oldPO.companyId) : null;
 
     // Keep billingModel in sync with paymentTerms

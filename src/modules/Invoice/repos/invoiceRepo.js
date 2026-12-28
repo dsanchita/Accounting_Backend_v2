@@ -44,6 +44,7 @@ export const getInvoiceByIdRepo = async (id) => {
     const invoice = await Invoice.findById(id)
       .populate({ path: "linkedPO", select: "poNumber poDate vendor poreferencevalue paymentTerms deliveryDate", model: PurchaseOrder })
       .populate({ path: "salesJournalId", model: Journal })
+      .populate({ path: "reversalJournalId", model: Journal })
       .populate({ path: "debtorAccountId", model: Account })
       .populate({ path: "revenueAccountId", model: Account })
       .populate({ path: "taxAccountId", model: Account })
@@ -70,6 +71,7 @@ export const getInvoicesRepo = async (filter = {}, options = {}) => {
 
     const invoices = await Invoice.find(filter)
       .populate({ path: "linkedPO", select: "poNumber poDate poreferencevalue", model: PurchaseOrder })
+      .populate({ path: "reversalJournalId", select: "_id number date", model: Journal })
       .populate({ path: "paymentIds", model: Payment })
       .sort(sort)
       .limit(limit)
@@ -211,12 +213,19 @@ export const getInvoicePendingApprovalRepo = async (companyId) => {
     const Invoice = await getInvoiceModel();
     const invoices = await Invoice.find({
       companyId,
-      approvalStatus: "Pending",
+      $or: [
+        { approvalStatus: "Pending" },
+        { "reversalRequest.status": "Pending" },
+      ],
     })
-      .sort({ invoiceDate: -1 })
+      .sort({ updatedAt: -1, invoiceDate: -1 })
       .lean();
 
-    return invoices;
+    return invoices.map((inv) => ({
+      ...inv,
+      actionType:
+        inv.reversalRequest?.status === "Pending" ? "reverse" : inv.actionType,
+    }));
   } catch (error) {
     throw new AppError(
       error.message || "Error retrieving pending invoices",
