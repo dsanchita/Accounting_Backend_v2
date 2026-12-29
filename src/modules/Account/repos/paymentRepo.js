@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import AppError from "../../../utils/AppError.js";
 import { getPaymentModel } from "../models/Payment.js";
+import { getJournalModel } from "../models/Journal.js";
 
 export const createPaymentRepo = async (paymentData) => {
   try {
@@ -17,10 +18,10 @@ export const createPaymentRepo = async (paymentData) => {
 
 export const getPaymentByIdRepo = async (id) => {
   try {
-    const Payment = await getPaymentModel();
+    const [Payment, Journal] = await Promise.all([getPaymentModel(), getJournalModel()]);
     const payment = await Payment.findById(id)
-      .populate("journalId")
-      .populate("reversalJournalId")
+      .populate({ path: "journalId", model: Journal })
+      .populate({ path: "reversalJournalId", model: Journal })
       .lean();
 
     if (!payment) {
@@ -35,11 +36,11 @@ export const getPaymentByIdRepo = async (id) => {
 
 export const getPaymentsRepo = async (filter = {}, options = {}) => {
   try {
-    const Payment = await getPaymentModel();
+    const [Payment, Journal] = await Promise.all([getPaymentModel(), getJournalModel()]);
     const { sort = { paymentDate: -1 }, limit = 0, skip = 0 } = options;
 
     const payments = await Payment.find(filter)
-      .populate("journalId")
+      .populate({ path: "journalId", model: Journal })
       .sort(sort)
       .limit(limit)
       .skip(skip)
@@ -53,11 +54,11 @@ export const getPaymentsRepo = async (filter = {}, options = {}) => {
 
 export const getPaymentsByClientRepo = async (clientId, companyId, options = {}) => {
   try {
-    const Payment = await getPaymentModel();
+    const [Payment, Journal] = await Promise.all([getPaymentModel(), getJournalModel()]);
     const { sort = { paymentDate: -1 }, limit = 0, skip = 0 } = options;
 
     const payments = await Payment.find({ clientId, companyId })
-      .populate("journalId")
+      .populate({ path: "journalId", model: Journal })
       .sort(sort)
       .limit(limit)
       .skip(skip)
@@ -71,10 +72,10 @@ export const getPaymentsByClientRepo = async (clientId, companyId, options = {})
 
 export const getPaymentsByInvoiceRepo = async (invoiceId, companyId) => {
   try {
-    const Payment = await getPaymentModel();
+    const [Payment, Journal] = await Promise.all([getPaymentModel(), getJournalModel()]);
     const payments = await Payment.find({ invoiceId, companyId })
-      .populate("journalId")
-      .populate("reversalJournalId")
+      .populate({ path: "journalId", model: Journal })
+      .populate({ path: "reversalJournalId", model: Journal })
       .sort({ paymentDate: -1, postingDate: -1, createdAt: -1 })
       .lean();
 
@@ -90,8 +91,8 @@ export const getPaymentsByInvoiceRepo = async (invoiceId, companyId) => {
 
 export const updatePaymentRepo = async (id, updateData) => {
   try {
-    const Payment = await getPaymentModel();
-    const payment = await Payment.findByIdAndUpdate(id, updateData, { new: true }).populate("journalId");
+    const [Payment, Journal] = await Promise.all([getPaymentModel(), getJournalModel()]);
+    const payment = await Payment.findByIdAndUpdate(id, updateData, { new: true }).populate({ path: "journalId", model: Journal });
 
     if (!payment) {
       throw new AppError("Payment not found", 404, "updatePaymentRepo");

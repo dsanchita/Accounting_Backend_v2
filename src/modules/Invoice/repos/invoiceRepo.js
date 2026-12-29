@@ -66,6 +66,7 @@ export const getInvoicesRepo = async (filter = {}, options = {}) => {
     await ensureInvoicePopulateModels();
     const Invoice = await getInvoiceModel();
     const PurchaseOrder = await getPurchaseOrderModel();
+    const Journal = await getJournalModel();
     const Payment = await getPaymentModel();
     const { sort = { invoiceDate: -1 }, limit = 0, skip = 0 } = options;
 
