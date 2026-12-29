@@ -66,6 +66,7 @@ app.use(
     credentials: true, // ✅ Allow credentials (cookies, Authorization headers)
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+    exposedHeaders: ["Content-Disposition", "Content-Length"],
     maxAge: 86400, // 24 hours
   })
 );

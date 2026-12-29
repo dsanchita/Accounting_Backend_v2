@@ -996,8 +996,20 @@ export const downloadPdfPurchaseOrder = async (req, res, next) => {
       : "PurchaseOrder-Template Without Signature.docx";
 
     const templateData = preparePurchaseOrderData(purchaseOrder);
-    const wordBuffer = await generateWordDocument(templateName, templateData);
-    const pdfBuffer = await generatePdfFromWord(wordBuffer);
+    const [wordBuffer, company] = await Promise.all([
+      generateWordDocument(templateName, templateData),
+      purchaseOrder.companyId
+        ? findCompanyByIdRepo(purchaseOrder.companyId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const pdfBuffer = await generatePdfFromWord(wordBuffer, {
+      docType: "purchase_order",
+      templateName,
+      data: templateData,
+      rawDoc: purchaseOrder,
+      company,
+      withSignature: Boolean(purchaseOrder.withSignature),
+    });
 
     sendDocumentResponse(
       res,

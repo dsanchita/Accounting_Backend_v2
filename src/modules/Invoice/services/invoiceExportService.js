@@ -104,7 +104,13 @@ export const exportInvoice = async (invoice, format = "pdf", outputDir = "./uplo
     }
 
     if (format === "pdf" || format === "both") {
-      const pdfBuffer = await generatePdfFromWord(wordBuffer);
+      const pdfBuffer = await generatePdfFromWord(wordBuffer, {
+        docType: "invoice",
+        templateName,
+        data,
+        rawDoc: invoice,
+        withSignature: Boolean(invoice.withSignature),
+      });
       const pdfPath = join(outputDir, `${baseFileName}.pdf`);
       writeFileSync(pdfPath, pdfBuffer);
       results.pdfPath = pdfPath;

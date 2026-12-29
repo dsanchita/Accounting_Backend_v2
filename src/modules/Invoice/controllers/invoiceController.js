@@ -1808,8 +1808,18 @@ export const downloadPdfInvoice = async (req, res, next) => {
       : "Invoice-Template without signeture.docx";
 
     const templateData = prepareInvoiceData(invoice);
-    const wordBuffer = await generateWordDocument(templateName, templateData);
-    const pdfBuffer = await generatePdfFromWord(wordBuffer);
+    const [wordBuffer, company] = await Promise.all([
+      generateWordDocument(templateName, templateData),
+      invoice.companyId ? findCompanyByIdRepo(invoice.companyId).catch(() => null) : Promise.resolve(null),
+    ]);
+    const pdfBuffer = await generatePdfFromWord(wordBuffer, {
+      docType: "invoice",
+      templateName,
+      data: templateData,
+      rawDoc: invoice,
+      company,
+      withSignature: Boolean(invoice.withSignature),
+    });
 
     sendDocumentResponse(
       res,
